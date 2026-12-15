@@ -28,7 +28,7 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 - `op=status, task=xxx` — 组合判定：基线时间 + 复核快照 + 最近一次复核记录 → `gate.allowed`
 - `op=add, task=xxx, reviewer=provider/model, reportPath=..., bugs=N, concerns=N, verdict=converged|not-converged` — 记账复核报告
 - `op=list, limit=10, task=xxx` — 查复核账本（可按任务过滤，坏行返回 `badLineNumbers`）
-- `op=verify, task=xxx, limit=50` — 复核历史：重算报告哈希、检查复核后文件是否又变过
+- `op=verify, task=xxx, limit=50` — 复核历史：重算报告哈希、检查复核后文件是否又变过，并用入账时的 `root` 重放证据解析
 
 ## 交付前判定（status）
 
@@ -52,7 +52,7 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 | **T2** | ≤200 行 且 ≤6 文件，或命中风险路径 | 审 | 免费档 | 1 轮 |
 | **T3** | >200 行 或 >6 文件，或风险路径+大改 | 审 | 付费强模型 `deepseek-v4-pro` | 1 轮 |
 
-- 风险路径：`auth / permission / payment / security / secret / migrate / deploy / release`、`review-gate`、`purge`、`patch.mjs`、`receipt.mjs`、`cordis.patch.yml`、`schedule`、`.env` 等（可用 `riskPaths` 追加）。
+- 风险路径：`auth / permission / payment / security / secret / migrate / deploy / release`、`review-gate`、`purge`、`patch.mjs`、`receipt.mjs`、`cordis.patch.yml`、`schedule`、`.env` 等（可用 `riskPaths` 追加）。自定义模式单条 ≤200 字符、最多 50 条，疑似嵌套量词（如 `(a+)+`）会被拒绝，避免灾难性回溯。
 - **每项改动最多 1 轮 reviewer**；一轮后剩余 CONCERN 记进账本即可，不为追求 `converged` 反复开审。
 - 小活/文档改动不过门，避免无谓的 token 消耗。
 
@@ -78,7 +78,7 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 
 默认写在 `~/.dsh/review-gate/`：`baselines/*.json` + `reviews.jsonl` + `receipts.jsonl`。可用 `dataDir` 覆盖；装配补丁里的 `config.dataDir` 作为默认值（留空则忽略，相对路径按插件加载时的工作目录解析，建议写绝对路径），`config.reviewer` 作为 `op=add` 的默认复核者。
 
-账本只追加：每条记录写入口追加一次并回读校验该段，不再整文件重写；`op=list` 分块扫描、只在内存里保留最后 `limit` 条。
+账本只追加：每条记录写入口追加一次并回读校验该段，不再整文件重写；`op=list` 默认精确统计（分块扫描，内存只留最后 `limit` 条），传 `exact=false` 时只倒读尾部，返回 `partial: true` 且 `total`/`badLines` 为 `null`（适合只看最近几条）。`op=verify` 一律走尾部快读。
 
 基线同时记录文件的原始路径与绝对路径（`schemaVersion: 1`），`op=drift` 因此不依赖当前工作目录；`op=add` 也把 `reportPath` 记成绝对路径。旧格式基线仍可读取，`op=drift` 会返回 `legacy: true`，建议重新抓一次基线。
 

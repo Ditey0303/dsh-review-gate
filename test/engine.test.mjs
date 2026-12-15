@@ -891,3 +891,83 @@ test('发布面：engines.node 与 files 覆盖入口文件', () => {
     assert.ok(pkg.files.includes(f), `files 应包含 ${f}`);
   }
 });
+
+// ---------------- 风险收尾：verify 证据重放 / ReDoS 防护 / 尾部快读 ----------------
+
+test('verify 用入账 root 重放证据，指针失效时报出', () => {
+  const dataDir = tmp('rg-data-');
+  const reportDir = tmp('rg-report-');
+  const rootDir = tmp('rg-root-');
+  const src = path.join(rootDir, 'src');
+  mkdirSync(src, { recursive: true });
+  const code = path.join(src, 'a.js');
+  writeFileSync(code, 'a\nb\nc\n');
+  const report = writeReport(reportDir, '## BUG\n- 问题 — src/a.js:3\n结论: not-converged\n');
+
+  const entry = add({ task: 'replay', reviewer: 'x/y', reportPath: report, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir, root: rootDir });
+  assert.equal(entry.root, rootDir);
+
+  let r = verifyHistory({ dataDir });
+  assert.equal(r.ok, true, JSON.stringify(r.issues));
+  assert.equal(r.entries[0].evidenceOk, true);
+
+  writeFileSync(code, 'a\n');
+  r = verifyHistory({ dataDir });
+  assert.equal(r.entries[0].evidenceOk, false);
+  assert.match(r.issues.join('|'), /证据失效 — 行号越界/);
+
+  rmSync(code);
+  r = verifyHistory({ dataDir });
+  assert.match(r.issues.join('|'), /证据失效 — 引用的文件不存在/);
+});
+
+test('riskPaths 拒绝嵌套量词、超长与超量，正常模式仍可用', () => {
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: ['(a+)+$'] }), { code: 'E_INPUT' });
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: ['(a*)*'] }), { code: 'E_INPUT' });
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: ['x'.repeat(201)] }), /过长/);
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: Array.from({ length: 51 }, (_, i) => `p${i}`) }), /最多 50/);
+
+  const ok = classify({ files: ['a/x.js'], riskPaths: ['(?:a|b)/'] });
+  assert.deepEqual(ok.riskHits, ['a/x.js']);
+  assert.equal(ok.tier, 'T2');
+});
+
+test('list exact=false 只倒读尾部，多字节跨块不出错', () => {
+  const dataDir = tmp('rg-data-');
+  mkdirSync(dataDir, { recursive: true });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  const lines = [];
+  for (let i = 0; i < 2000; i += 1) {
+    lines.push(JSON.stringify({ at: new Date().toISOString(), task: `任务-${i}`, reviewer: 'x', verdict: 'converged', pad: '汉'.repeat(20) }));
+  }
+  writeFileSync(ledger, lines.join('\n') + '\n');
+
+  const tail = list({ dataDir, limit: 3, exact: false });
+  assert.equal(tail.total, null);
+  assert.equal(tail.badLines, null);
+  assert.equal(tail.partial, true);
+  assert.deepEqual(tail.entries.map((e) => e.task), ['任务-1997', '任务-1998', '任务-1999']);
+
+  const filtered = list({ dataDir, limit: 2, exact: false, task: '任务-1999' });
+  assert.equal(filtered.entries.length, 1);
+  assert.equal(filtered.entries[0].task, '任务-1999');
+
+  const exact = list({ dataDir, limit: 3 });
+  assert.equal(exact.total, 2000);
+  assert.deepEqual(exact.entries.map((e) => e.task), ['任务-1997', '任务-1998', '任务-1999']);
+});
+
+test('工具入口透出 list 的 partial 与 total:null', async () => {
+  const tools = [];
+  const dataDir = tmp('rg-data-');
+  await apply({ tools: { register: (t) => tools.push(t) } }, { dataDir });
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  await tools[0].execute({ op: 'add', task: 'tail', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged' });
+
+  const res = await tools[0].execute({ op: 'list', limit: 1, exact: false });
+  assert.equal(res.ok, true);
+  assert.equal(res.total, null);
+  assert.equal(res.partial, false);
+  assert.equal(res.entries.length, 1);
+});

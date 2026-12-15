@@ -28,7 +28,7 @@ function resolveConfig(config = {}) {
 }
 
 async function execute(args, exec, cfg = {}) {
-  const { op, task, files, reviewer, reportPath, bugs, concerns, verdict, limit, root, linesAdded, linesRemoved, riskPaths } = args ?? {};
+  const { op, task, files, reviewer, reportPath, bugs, concerns, verdict, limit, exact, root, linesAdded, linesRemoved, riskPaths } = args ?? {};
   if (!OP.includes(op)) return { ok: false, error: `op 只接受 ${OP.join(' / ')}` };
   const dataDir = args && args.dataDir ? args.dataDir : cfg.dataDir;
   try {
@@ -56,8 +56,8 @@ async function execute(args, exec, cfg = {}) {
       return withReceipt({ ok: true, op, task: r.task, verdict: r.verdict, at: r.at, receipt: r.receipt }, r.receipt);
     }
     if (op === 'list') {
-      const r = list({ dataDir, limit: limit ?? 10, task: task || null });
-      return { ok: true, op, total: r.total, badLines: r.badLines, badLineNumbers: r.badLineNumbers, entries: r.entries };
+      const r = list({ dataDir, limit: limit ?? 10, task: task || null, exact: exact !== false });
+      return { ok: true, op, total: r.total, badLines: r.badLines, badLineNumbers: r.badLineNumbers, partial: r.partial, entries: r.entries };
     }
     if (op === 'verify') {
       const r = verifyHistory({ dataDir, limit: limit ?? 50, task: task || null });
@@ -74,7 +74,7 @@ export async function apply(ctx, config = {}) {
   const tool = {
     name: 'review_gate',
     host: 'independent',
-    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移（可选 files 作本次申报清单，返回未申报漂移 unexpected 与基线未覆盖 untracked）；op=status 把基线时间、复核快照与最近一次复核记录合成 gate.allowed 判定；op=add 校验并记账复核报告（报告须含 BUG 区块与「结论: converged|not-converged」，CONCERN 区块在 concerns>0 时必填；每条 BUG 必带真实存在的文件:行号，证据按「绝对路径 → root → 报告所在目录」解析且只校验普通文件，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本（可按 task 过滤，坏行返回行号）；op=verify 重新核对历史记录的报告哈希与复核后状态。baseline/add 会返回 receipt（回读 verified、回执 logged），回执日志写失败时附 warning。失败结果带 code（E_INPUT/E_TASK/E_BASELINE/E_REPORT/E_EVIDENCE/E_LEDGER/E_LOCK/E_INTERNAL）。',
+    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移（可选 files 作本次申报清单，返回未申报漂移 unexpected 与基线未覆盖 untracked）；op=status 把基线时间、复核快照与最近一次复核记录合成 gate.allowed 判定；op=add 校验并记账复核报告（报告须含 BUG 区块与「结论: converged|not-converged」，CONCERN 区块在 concerns>0 时必填；每条 BUG 必带真实存在的文件:行号，证据按「绝对路径 → root → 报告所在目录」解析且只校验普通文件，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本（可按 task 过滤，坏行返回行号；exact=false 时只倒读尾部）；op=verify 重新核对历史记录的报告哈希、复核后状态，并用入账时的 root 重放证据解析。baseline/add 会返回 receipt（回读 verified、回执 logged），回执日志写失败时附 warning。失败结果带 code（E_INPUT/E_TASK/E_BASELINE/E_REPORT/E_EVIDENCE/E_LEDGER/E_LOCK/E_INTERNAL）。',
     parameters: {
       type: 'object',
       properties: {
@@ -92,6 +92,7 @@ export async function apply(ctx, config = {}) {
         concerns: { type: 'integer', description: 'add 必填：报告里的 CONCERN 条目数' },
         verdict: { type: 'string', enum: ['converged', 'not-converged'], description: 'add 必填：结论' },
         limit: { type: 'integer', description: 'list 可选：最近 N 条，默认 10；verify 可选：核对最近 N 条，默认 50' },
+        exact: { type: 'boolean', description: 'list 可选：默认 true 精确统计 total/坏行；传 false 只倒读尾部，返回 partial 且 total/badLines 为 null' },
         dataDir: { type: 'string', description: '可选：数据目录，默认装配 config.dataDir 或 ~/.dsh/review-gate' },
       },
       required: ['op'],

@@ -368,6 +368,21 @@ function verifyEvidence(bullet, reportPath, { root = null, maxBytes = MAX_EVIDEN
   return errors;
 }
 
+// 抽出 BUG 区块的条目解析，add 与 verify 共用同一套规则。
+function bugBullets(text) {
+  const section = getSection(text, 'BUG');
+  if (section === null) return null;
+  const bullets = [];
+  for (const rawLine of section.split(/\r?\n/)) {
+    if (!rawLine.trim()) continue;
+    const t = rawLine.trim();
+    if (/^[-*•]\s+/.test(t)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
+    if (/^\s+/.test(rawLine)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
+    return { error: `BUG 区块出现非条目正文：${t.slice(0,50)}` };
+  }
+  return { bullets };
+}
+
 export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir, root }) {
   const p = paths(dataDir);
   if (!task || !reviewer || !reportPath) throw fail('E_INPUT', '缺 task / reviewer / reportPath');
@@ -393,20 +408,15 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   if (new Set(conclusions).size !== 1) throw fail('E_REPORT', '报告出现多个互相矛盾的结论');
   if (conclusions[0] !== verdict) throw fail('E_REPORT', `报告结论(${conclusions[0]}) 与 verdict(${verdict}) 不一致`);
 
-  const bugSection = getSection(text, 'BUG');
-  if (bugSection === null) throw fail('E_REPORT', '报告缺少「## BUG」区块');
-  const bullets = [];
-  for (const rawLine of bugSection.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const t = rawLine.trim();
-    if (/^[-*•]\s+/.test(t)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
-    if (/^\s+/.test(rawLine)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
-    throw fail('E_REPORT', `BUG 区块出现非条目正文：${t.slice(0,50)}`);
-  }
+  const absRoot = root ? path.resolve(root) : null;
+  const parsedBugs = bugBullets(text);
+  if (parsedBugs === null) throw fail('E_REPORT', '报告缺少「## BUG」区块');
+  if (parsedBugs.error) throw fail('E_REPORT', parsedBugs.error);
+  const bullets = parsedBugs.bullets;
   const evErrors = [];
   for (const b of bullets) {
     if (!findEvidence(b).length) evErrors.push(`BUG 条目缺证据：${b.slice(0,50)}`);
-    else evErrors.push(...verifyEvidence(b, absReport, { root }));
+    else evErrors.push(...verifyEvidence(b, absReport, { root: absRoot }));
   }
   if (evErrors.length) throw fail('E_EVIDENCE', `BUG 证据核验失败 ${evErrors.length} 条：${evErrors[0]}`);
   if (bullets.length !== bugs) throw fail('E_REPORT', `报告 BUG 条目数(${bullets.length}) 与 bugs(${bugs}) 不一致`);
@@ -435,6 +445,7 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   }
 
   const entry = { at: new Date().toISOString(), task, reviewer, bugs, concerns, verdict, reportPath: absReport, reportSha256: sha256Buffer(reportBuf) };
+  if (absRoot) entry.root = absRoot;
   if (state) entry.state = state;
   const receipt = appendLine(p.ledger, JSON.stringify(entry) + '\n', { logPath: p.receipts });
   return { ...entry, receipt: receiptInfo(receipt) };
@@ -476,19 +487,57 @@ function scanLedger(file, { limit = Infinity, task = null } = {}) {
   return { total, badLines, badLineNumbers, entries: ring };
 }
 
-export function list({ dataDir, limit = 10, task = null } = {}) {
+// 从文件尾部倒读，只取最后 limit 条匹配记录；不需要 total / 坏行行号，成本与 limit 相关。
+function readTailEntries(file, { limit, task = null } = {}) {
+  const fd = openSync(file, 'r');
+  try {
+    const size = statSync(file).size;
+    let pos = size;
+    let carry = Buffer.alloc(0);
+    const matches = [];
+    while (pos > 0 && matches.length < limit) {
+      const len = Math.min(64 * 1024, pos);
+      pos -= len;
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, pos);
+      // carry 保存更早位置被截断的半行；按字节拼接后再解码，避免多字节字符被切断。
+      const merged = Buffer.concat([buf, carry]);
+      const parts = merged.toString('utf8').split('\n');
+      // 只有当本块不是从文件头开始时，首段才是被截断的半行。
+      carry = pos > 0 ? Buffer.from(parts.shift(), 'utf8') : Buffer.alloc(0);
+      const block = [];
+      for (const l of parts) {
+        if (!l.trim()) continue;
+        let obj;
+        try { obj = JSON.parse(l); } catch { continue; }
+        if (task && obj.task !== task) continue;
+        block.push(obj);
+      }
+      if (block.length) matches.unshift(...block);
+    }
+    return { entries: matches.slice(-limit), partial: pos > 0 };
+  } finally { closeSync(fd); }
+}
+
+export function list({ dataDir, limit = 10, task = null, exact = true } = {}) {
   const p = paths(dataDir);
   if (!Number.isInteger(limit) || limit < 1) throw fail('E_INPUT', 'limit 必须是正整数');
   if (task !== null && typeof task !== 'string') throw fail('E_INPUT', 'task 过滤只接受字符串');
-  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0, badLineNumbers: [] };
+  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0, badLineNumbers: [], partial: false };
+  if (!exact) {
+    // 快速路径：只回读尾部，total / badLines 不再精确（返回 null）。
+    const tail = withFileLock(p.ledger, () => readTailEntries(p.ledger, { limit, task }), { timeoutMs: 3000 });
+    return { total: null, entries: tail.entries, badLines: null, badLineNumbers: [], partial: tail.partial };
+  }
   const res = withFileLock(p.ledger, () => scanLedger(p.ledger, { limit, task }), { timeoutMs: 3000 });
-  return { total: res.total, entries: res.entries, badLines: res.badLines, badLineNumbers: res.badLineNumbers };
+  return { total: res.total, entries: res.entries, badLines: res.badLines, badLineNumbers: res.badLineNumbers, partial: false };
 }
 
-// 复核历史：重新核对每条记录的「报告是否还在、内容是否被换、复核后文件是否又变了」。
+// 复核历史：重新核对每条记录的「报告是否还在、内容是否被换、复核后文件是否又变了」，
+// 并用入账时保存的 root 重放一次证据解析，确认引用的文件:行号现在仍然成立。
 export function verifyHistory({ task = null, dataDir, limit = 50 } = {}) {
   if (!Number.isInteger(limit) || limit < 1) throw fail('E_INPUT', 'limit 必须是正整数');
-  const rows = list({ dataDir, limit, task }).entries;
+  const rows = list({ dataDir, limit, task, exact: false }).entries;
   const issues = [];
   const entries = rows.map((e) => {
     let reportExists = false, reportHashOk = false;
@@ -500,10 +549,25 @@ export function verifyHistory({ task = null, dataDir, limit = 50 } = {}) {
     const stateChanged = Array.isArray(e.state)
       ? e.state.filter((s) => hashFile(typeof s.abs === 'string' && s.abs ? s.abs : path.resolve(s.path)) !== s.sha256).map((s) => s.path)
       : [];
+    let evidenceIssues = [];
+    if (reportExists && reportHashOk) {
+      try {
+        const parsed = bugBullets(readFileSync(e.reportPath, 'utf8'));
+        if (parsed === null) evidenceIssues.push('报告缺少「## BUG」区块');
+        else if (parsed.error) evidenceIssues.push(parsed.error);
+        else {
+          for (const b of parsed.bullets) {
+            if (!findEvidence(b).length) { evidenceIssues.push(`BUG 条目缺证据：${b.slice(0, 50)}`); continue; }
+            evidenceIssues.push(...verifyEvidence(b, e.reportPath, { root: e.root || null }));
+          }
+        }
+      } catch { evidenceIssues.push('报告重新解析失败'); }
+    }
     if (!reportExists) issues.push(`${e.task}@${e.at}：报告文件已不存在（${e.reportPath}）`);
     else if (!reportHashOk) issues.push(`${e.task}@${e.at}：报告内容与入账哈希不一致`);
     if (stateChanged.length) issues.push(`${e.task}@${e.at}：复核后文件又发生变化（${stateChanged.slice(0, 3).join(', ')}）`);
-    return { at: e.at, task: e.task, reviewer: e.reviewer, verdict: e.verdict, reportExists, reportHashOk, stateChanged };
+    for (const ev of evidenceIssues) issues.push(`${e.task}@${e.at}：证据失效 — ${ev}`);
+    return { at: e.at, task: e.task, reviewer: e.reviewer, verdict: e.verdict, reportExists, reportHashOk, stateChanged, evidenceOk: evidenceIssues.length === 0, evidenceIssues };
   });
   return { checked: entries.length, ok: issues.length === 0, entries, issues };
 }
@@ -553,6 +617,10 @@ export function status({ task, dataDir } = {}) {
 //   T3 大改动或命中风险路径（鉴权/权限/支付/迁移/安全/补丁/回执/发布）→ 付费强模型 1 轮
 const DOC_EXT = /\.(md|markdown|txt|rst|adoc|log|svg|png|jpe?g|webp|gif)$/i;
 const RISK_RE = /(^|[\/\\])(auth|authn|authz|permission|security|payment|billing|credential|secret|migrat|deploy|release)([\/\\._-]|$)|review-gate|purge|patch\.mjs|receipt\.mjs|cordis\.patch\.yml|schedule|\.env/i;
+const MAX_RISK_PATTERN = 200;
+const MAX_RISK_PATTERNS = 50;
+// 形如 (a+)+、(a*)*、(a{1,3})+ 的嵌套量词是灾难性回溯的典型来源，直接拒掉。
+const NESTED_QUANT = /\((?:[^()\\]|\\.)*[+*{][^()]*\)[+*{]/;
 
 export function classify({ files = [], linesAdded, linesRemoved, riskPaths } = {}) {
   if (!Array.isArray(files) || !files.length) throw fail('E_INPUT', 'classify 需要 files');
@@ -575,12 +643,19 @@ export function classify({ files = [], linesAdded, linesRemoved, riskPaths } = {
     ? norm.reduce((s, f) => s + f.added + f.removed, 0)
     : (added || 0) + (removed || 0);
   // riskPaths 逐个编译：坏正则直接报 E_INPUT，不会拼成大正则后一处出错全盘失效。
-  const riskMatchers = Array.isArray(riskPaths) && riskPaths.length
-    ? riskPaths.map((p) => {
-        if (typeof p !== 'string' || !p) throw fail('E_INPUT', 'riskPaths 只接受非空字符串');
-        try { return new RegExp(p, 'i'); } catch (e) { throw fail('E_INPUT', `riskPaths 正则编译失败：${p} — ${e.message}`); }
-      })
-    : [RISK_RE];
+  // 另加长度与嵌套量词上限，避免自定义模式把 classify 拖进灾难性回溯。
+  let riskMatchers;
+  if (Array.isArray(riskPaths) && riskPaths.length) {
+    if (riskPaths.length > MAX_RISK_PATTERNS) throw fail('E_INPUT', `riskPaths 最多 ${MAX_RISK_PATTERNS} 条`);
+    riskMatchers = riskPaths.map((p) => {
+      if (typeof p !== 'string' || !p) throw fail('E_INPUT', 'riskPaths 只接受非空字符串');
+      if (p.length > MAX_RISK_PATTERN) throw fail('E_INPUT', `riskPaths 单条正则过长（>${MAX_RISK_PATTERN}）：${p.slice(0, 40)}…`);
+      if (NESTED_QUANT.test(p)) throw fail('E_INPUT', `riskPaths 疑似嵌套量词（可能灾难性回溯）：${p}`);
+      try { return new RegExp(p, 'i'); } catch (e) { throw fail('E_INPUT', `riskPaths 正则编译失败：${p} — ${e.message}`); }
+    });
+  } else {
+    riskMatchers = [RISK_RE];
+  }
   const riskHits = norm.filter((f) => riskMatchers.some((re) => re.test(f.path))).map((f) => f.path);
   const codeFiles = norm.filter((f) => !DOC_EXT.test(f.path));
   if (!codeFiles.length) {
