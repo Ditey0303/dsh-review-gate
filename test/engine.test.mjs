@@ -7,16 +7,16 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync,
-  rmSync, utimesSync, symlinkSync, unlinkSync,
+  rmSync, utimesSync, symlinkSync, unlinkSync, statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  baseline, drift, add, list, acquireLock, hashFile, __test,
+  baseline, drift, status, add, list, acquireLock, hashFile, __test,
 } from '../engine.mjs';
 import { apply } from '../index.js';
 
-const { processStartMs, verifyEvidence, MAX_EVIDENCE_BYTES } = __test;
+const { processStartMs, verifyEvidence, MAX_EVIDENCE_BYTES, getSection, NO_BUG, findEvidence } = __test;
 
 const ENGINE_URL = new URL('../engine.mjs', import.meta.url).href;
 const ORIGIN_CWD = process.cwd();
@@ -435,4 +435,323 @@ test('add 端到端：root 生效，绝对路径证据可用', () => {
     () => add({ task: 'r3', reviewer: 'x/y', reportPath: overRoot, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir, root: rootDir }),
     /行号越界/,
   );
+});
+
+// ---------------- P1-5：status 组合判定 ----------------
+
+test('status 无基线时拒绝并指出下一步', () => {
+  const r = status({ task: 'nope', dataDir: tmp('rg-data-') });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons[0], /无基线/);
+  assert.equal(r.review, null);
+  assert.equal(r.drift, null);
+});
+
+test('status 串起基线、复核快照与复核记录', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const file = path.join(proj, 'a.js');
+  writeFileSync(file, '1\n2\n');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  process.chdir(proj);
+  const snapAt = baseline({ task: 'g', files: ['a.js'], dataDir }).at;
+
+  let r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /无复核记录/);
+  assert.equal(r.baselineAt, snapAt);
+
+  // 基线后、复核前的改动属于正常流程，不应因为「漂移」被拒。
+  writeFileSync(file, '1\n2\n3\n');
+  r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /无复核记录/);
+  assert.ok(!r.gate.reasons.join('|').includes('存在漂移'));
+
+  add({ task: 'g', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, true, JSON.stringify(r.gate.reasons));
+  assert.equal(r.drift.count, 1);
+  assert.equal(r.review.task, 'g');
+
+  // 复核之后又改：状态快照不一致，必须拒绝。
+  writeFileSync(file, '1\n2\n3\n4\n');
+  r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /复核后文件又发生变化/);
+
+  // 还原到复核时的内容 → 重新放行。
+  writeFileSync(file, '1\n2\n3\n');
+  assert.equal(status({ task: 'g', dataDir }).gate.allowed, true);
+
+  // 基线时间晚于复核记录 → 拒绝。
+  const bp = path.join(dataDir, 'baselines', 'g.json');
+  const snap = JSON.parse(readFileSync(bp, 'utf8'));
+  snap.at = new Date(Date.now() + 60000).toISOString();
+  writeFileSync(bp, JSON.stringify(snap));
+  r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /早于基线/);
+
+  // 基线时间回到过去，再记一条 not-converged。
+  snap.at = new Date(Date.now() - 60000).toISOString();
+  writeFileSync(bp, JSON.stringify(snap));
+  const rep2 = writeReport(proj, '## BUG\n- 问题 — a.js:1\n结论: not-converged\n', 'r2.md');
+  add({ task: 'g', reviewer: 'x/y', reportPath: rep2, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir });
+  r = status({ task: 'g', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /not-converged/);
+});
+
+test('旧复核记录没有状态快照时退回比对基线漂移', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const file = path.join(proj, 'a.js');
+  writeFileSync(file, '1\n');
+  process.chdir(proj);
+  baseline({ task: 'legacy-review', files: ['a.js'], dataDir });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(ledger, JSON.stringify({
+    at: new Date(Date.now() + 1000).toISOString(), task: 'legacy-review', reviewer: 'x/y',
+    bugs: 0, concerns: 0, verdict: 'converged', reportPath: '/x', reportSha256: '0',
+  }) + '\n');
+  writeFileSync(file, '1\n2\n');
+
+  const r = status({ task: 'legacy-review', dataDir });
+  assert.equal(r.gate.allowed, false);
+  assert.match(r.gate.reasons.join('|'), /存在漂移/);
+});
+
+test('list 支持按 task 过滤', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  for (const task of ['a', 'b']) {
+    add({ task, reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  }
+  assert.equal(list({ dataDir }).total, 2);
+  const onlyA = list({ dataDir, task: 'a' });
+  assert.equal(onlyA.total, 1);
+  assert.equal(onlyA.entries.length, 1);
+  assert.equal(onlyA.entries[0].task, 'a');
+});
+
+// ---------------- P1-6：drift 语义 ----------------
+
+test('drift 区分 deleted 与 modified', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  writeFileSync(path.join(proj, 'b.js'), '2\n');
+  process.chdir(proj);
+  baseline({ task: 'sem', files: ['a.js', 'b.js'], dataDir });
+
+  writeFileSync(path.join(proj, 'a.js'), '1\n2\n');
+  rmSync(path.join(proj, 'b.js'));
+
+  const r = drift({ task: 'sem', dataDir });
+  assert.equal(r.count, 2);
+  const byPath = Object.fromEntries(r.drifted.map((d) => [d.path, d]));
+  assert.equal(byPath['a.js'].status, 'modified');
+  assert.equal(byPath['b.js'].status, 'deleted');
+  assert.equal(byPath['b.js'].after, null);
+  assert.equal(r.unexpected, null);
+  assert.equal(r.untracked, null);
+});
+
+test('drift 按申报清单给出 unexpected 与 untracked', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  writeFileSync(path.join(proj, 'b.js'), '1\n');
+  process.chdir(proj);
+  baseline({ task: 'decl', files: ['a.js', 'b.js'], dataDir });
+
+  writeFileSync(path.join(proj, 'a.js'), '1\n2\n');
+  writeFileSync(path.join(proj, 'b.js'), '1\n2\n');
+  const r = drift({ task: 'decl', dataDir, files: ['a.js', 'new.js'] });
+  assert.equal(r.count, 2);
+  assert.deepEqual(r.unexpected, ['b.js']);
+  assert.deepEqual(r.untracked, ['new.js']);
+
+  const clean = drift({ task: 'decl', dataDir, files: ['a.js', 'b.js'] });
+  assert.deepEqual(clean.unexpected, []);
+  assert.deepEqual(clean.untracked, []);
+});
+
+// ---------------- P1-7：证据与无 BUG 正则 ----------------
+
+test('EVIDENCE 覆盖常见语言与带空格的路径', () => {
+  const proj = tmp('rg-proj-');
+  mkdirSync(path.join(proj, 'src'), { recursive: true });
+  writeFileSync(path.join(proj, 'src', 'a.go'), 'a\nb\n');
+  writeFileSync(path.join(proj, 'src', 'b.rs'), 'a\n');
+  writeFileSync(path.join(proj, 'src', 'my file.js'), 'a\nb\nc\n');
+  writeFileSync(path.join(proj, 'db.sql'), 'select 1;\n');
+  writeFileSync(path.join(proj, 'ui.vue'), '<template/>\n');
+
+  for (const bullet of ['- 问题 — src/a.go:2', '- 问题 — src/b.rs:1', '- 问题 — db.sql:1', '- 问题 — ui.vue:1']) {
+    assert.deepEqual(verifyEvidence(bullet, path.join(proj, 'r.md'), { root: proj }), [], bullet);
+  }
+  const spaced = '- 问题 — `src/my file.js:3`';
+  assert.deepEqual(verifyEvidence(spaced, path.join(proj, 'r.md'), { root: proj }), []);
+  assert.deepEqual(findEvidence(spaced), [{ path: 'src/my file.js', line: 3 }]);
+});
+
+test('NO_BUG 识别常见「无 BUG」写法且不吞真问题', () => {
+  for (const s of ['- 无', '- 无 BUG（已核对）', '- 无问题', '- 没有发现问题', '- 未发现问题。', '- 未发现任何问题', '- 不存在问题', '- N/A', '- none', '- none found', '- no issues', '- no problems found']) {
+    assert.equal(NO_BUG.test(s), true, s);
+  }
+  for (const s of ['- 空指针 — src/a.js:2', '- 没有发现该问题已被修复', '- 无 BUG，但存在一个疑虑']) {
+    assert.equal(NO_BUG.test(s), false, s);
+  }
+});
+
+// ---------------- P1-8：账本追加写与尾读 ----------------
+
+test('账本追加：上一条缺尾换行时自动补行', () => {
+  const dataDir = tmp('rg-data-');
+  mkdirSync(dataDir, { recursive: true });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  writeFileSync(ledger, JSON.stringify({ at: new Date().toISOString(), task: 'legacy-row' }));
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+
+  add({ task: 'append', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  const rows = readFileSync(ledger, 'utf8').split('\n').filter(Boolean);
+  assert.equal(rows.length, 2);
+  assert.equal(JSON.parse(rows[0]).task, 'legacy-row');
+  assert.equal(JSON.parse(rows[1]).task, 'append');
+  assert.equal(list({ dataDir }).total, 2);
+});
+
+test('追加回执标记 mode=append、offset 与 verified', () => {
+  const dataDir = tmp('rg-data-');
+  mkdirSync(dataDir, { recursive: true });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  writeFileSync(ledger, JSON.stringify({ task: 'first' }) + '\n');
+  const before = statSync(ledger).size;
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+
+  const entry = add({ task: 'second', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(entry.receipt.mode, 'append');
+  assert.equal(entry.receipt.verified, true);
+  assert.equal(entry.receipt.logged, true);
+  assert.ok(entry.receipt.bytes > 0);
+
+  const receipts = readFileSync(path.join(dataDir, 'receipts.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const last = receipts[receipts.length - 1];
+  assert.equal(last.mode, 'append');
+  assert.equal(last.offset, before);
+  assert.equal(last.verified, true);
+});
+
+test('大账本仍只返回最后 limit 条，total 准确', () => {
+  const dataDir = tmp('rg-data-');
+  mkdirSync(dataDir, { recursive: true });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  const lines = [];
+  for (let i = 0; i < 500; i += 1) {
+    lines.push(JSON.stringify({ at: new Date().toISOString(), task: `bulk-${i}`, reviewer: 'x', bugs: 0, concerns: 0, verdict: 'converged', reportPath: '/x', reportSha256: '0' }));
+  }
+  writeFileSync(ledger, lines.join('\n') + '\n');
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  add({ task: 'tail', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+
+  const r = list({ dataDir, limit: 3 });
+  assert.equal(r.total, 501);
+  assert.equal(r.entries.length, 3);
+  assert.equal(r.entries[2].task, 'tail');
+  assert.equal(r.badLines, 0);
+});
+
+test('坏行计入 badLines，不影响合法条目与尾部读取', () => {
+  const dataDir = tmp('rg-data-');
+  mkdirSync(dataDir, { recursive: true });
+  const ledger = path.join(dataDir, 'reviews.jsonl');
+  writeFileSync(ledger, [JSON.stringify({ task: 'ok-1' }), '{not json', JSON.stringify({ task: 'ok-2' })].join('\n') + '\n');
+  const r = list({ dataDir, limit: 5 });
+  assert.equal(r.total, 2);
+  assert.equal(r.badLines, 1);
+  assert.deepEqual(r.entries.map((e) => e.task), ['ok-1', 'ok-2']);
+});
+
+// ---------------- P1-9：装配 config 接线 ----------------
+
+test('config.dataDir 作为默认数据目录，config.reviewer 作为 add 默认复核者', async () => {
+  const tools = [];
+  const dataDir = tmp('rg-data-');
+  await apply({ tools: { register: (t) => tools.push(t) } }, { dataDir, reviewer: 'cfg/model' });
+  const tool = tools[0];
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  process.chdir(proj);
+
+  const snap = await tool.execute({ op: 'baseline', task: 'cfg', files: ['a.js'] });
+  assert.equal(snap.ok, true);
+  assert.equal(existsSync(path.join(dataDir, 'baselines', 'cfg.json')), true);
+
+  const entry = await tool.execute({ op: 'add', task: 'cfg', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged' });
+  assert.equal(entry.ok, true);
+  assert.equal(list({ dataDir }).entries[0].reviewer, 'cfg/model');
+});
+
+test('config.dataDir 为空串时忽略，回落到默认目录而不是 cwd', async () => {
+  const tmpHome = tmp('rg-home-');
+  const prevHome = process.env.HOME;
+  const prevCwd = process.cwd();
+  const workDir = tmp('rg-work-');
+  writeFileSync(path.join(workDir, 'a.js'), '1\n');
+  const tools = [];
+  await apply({ tools: { register: (t) => tools.push(t) } }, { dataDir: '' });
+  const tool = tools[0];
+  process.env.HOME = tmpHome;
+  process.chdir(workDir);
+  try {
+    const res = await tool.execute({ op: 'baseline', task: 'home', files: ['a.js'] });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(existsSync(path.join(tmpHome, '.dsh', 'review-gate', 'baselines', 'home.json')), true);
+    assert.equal(existsSync(path.join(workDir, 'baselines')), false);
+  } finally {
+    process.env.HOME = prevHome;
+    process.chdir(prevCwd);
+  }
+});
+
+// ---------------- P1-10：CONCERN 口径与 getSection 宽容 ----------------
+
+test('getSection 容忍复数标题', () => {
+  const text = ['## BUGS', '- 问题一', '## CONCERNS', '- 风险一', '结论: not-converged'].join('\n');
+  assert.equal(getSection(text, 'BUG'), '- 问题一');
+  assert.equal(getSection(text, 'CONCERN'), '- 风险一');
+});
+
+test('CONCERN 区块可选，写了才校验；「没有发现问题」不计入条目', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const noConcern = writeReport(proj, '## BUG\n- 无\n结论: converged\n', 'no-concern.md');
+  const e1 = add({ task: 'c1', reviewer: 'x/y', reportPath: noConcern, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(e1.concerns, 0);
+
+  const emptyConcern = writeReport(proj, '## BUG\n- 无\n## CONCERN\n- 没有发现问题\n结论: converged\n', 'empty-concern.md');
+  const e2 = add({ task: 'c2', reviewer: 'x/y', reportPath: emptyConcern, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(e2.concerns, 0);
+
+  const mismatched = writeReport(proj, '## BUG\n- 无\n## CONCERN\n- 风险一\n结论: converged\n', 'mismatch.md');
+  assert.throws(
+    () => add({ task: 'c3', reviewer: 'x/y', reportPath: mismatched, bugs: 0, concerns: 0, verdict: 'converged', dataDir }),
+    /CONCERN 条目数/,
+  );
+});
+
+test('报告使用 ## BUGS 标题也能正常入账', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUGS\n- 无\n## CONCERNS\n- 无\n结论: converged\n');
+  const entry = add({ task: 'plural', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(entry.verdict, 'converged');
 });
