@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync,
-  openSync, closeSync, unlinkSync, statSync, fsyncSync, renameSync,
+  openSync, closeSync, unlinkSync, statSync, fsyncSync, renameSync, utimesSync,
 } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -41,11 +41,49 @@ function paths(dataDir = defaultDataDir()) {
   };
 }
 
-// ---- lock: O_EXCL + ownership token + atomic stale takeover ----
+// ---- lock: O_EXCL + ownership token + heartbeat + stale takeover ----
+// Linux USER_HZ 固定为 100，/proc/<pid>/stat 的 starttime 以 tick 计。
+const USER_HZ = 100;
+
+// 进程启动时刻（epoch ms）。拿不到（非 Linux / 进程已消失）返回 null。
+function processStartMs(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (pid === process.pid) return Date.now() - Math.round(process.uptime() * 1000);
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = raw.lastIndexOf(')');
+    if (end < 0) return null;
+    // 去掉 "pid (comm) " 后从第 3 字段 state 开始，starttime 是第 22 字段。
+    const ticks = Number(raw.slice(end + 2).split(' ')[19]);
+    const uptimeSec = Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
+    if (!Number.isFinite(ticks) || !Number.isFinite(uptimeSec)) return null;
+    const at = Date.now() - uptimeSec * 1000 + (ticks / USER_HZ) * 1000;
+    if (!Number.isFinite(at) || at > Date.now() + 60000) return null;
+    return at;
+  } catch { return null; }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
+}
+
+// 持锁者是否仍是当初那个进程。PID 可能被系统复用，所以：
+// - 有 /proc 时按进程启动时间比对，启动时间晚于持锁时间即判定为复用后的新进程；
+// - 拿不到时保守认为还活着，交给超时兜底（避免误抢）。
+function sameHolderAlive(holder) {
+  if (!holder || !pidAlive(holder.pid)) return false;
+  const started = processStartMs(holder.pid);
+  if (started === null) return true;
+  if (typeof holder.at !== 'number') return true;
+  return started <= holder.at + 2000;
+}
+
 export function acquireLock(target, { timeoutMs = 5000, pollMs = 50, staleMs = 30000 } = {}) {
   const lockPath = target + '.lock';
   const start = Date.now();
   const token = randomUUID();
+  const beatMs = Math.max(20, Math.floor(staleMs / 3));
   for (;;) {
     try {
       const fd = openSync(lockPath, 'wx');
@@ -53,9 +91,20 @@ export function acquireLock(target, { timeoutMs = 5000, pollMs = 50, staleMs = 3
       catch (we) { try { closeSync(fd); } catch {} try { unlinkSync(lockPath); } catch {} throw we; }
       closeSync(fd);
       let released = false;
+      // 长持有期间刷新 mtime，避免被别的进程按陈旧锁接管（同步临界区很短，正常不会触发）。
+      const beat = setInterval(() => {
+        try {
+          const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (!cur || cur.token !== token) { clearInterval(beat); return; }
+          const now = new Date();
+          utimesSync(lockPath, now, now);
+        } catch { clearInterval(beat); }
+      }, beatMs);
+      if (typeof beat.unref === 'function') beat.unref();
       return () => {
         if (released) return;
         released = true;
+        clearInterval(beat);
         try {
           const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
           if (cur && cur.token === token) unlinkSync(lockPath);
@@ -63,30 +112,22 @@ export function acquireLock(target, { timeoutMs = 5000, pollMs = 50, staleMs = 3
       };
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      let st = null;
-      try { st = statSync(lockPath); } catch { continue; }
-      if (st && Date.now() - st.mtimeMs > staleMs) {
-        let holder = null;
-        try { holder = JSON.parse(readFileSync(lockPath, 'utf8')); } catch {}
-        let alive = false;
-        if (holder && Number.isInteger(holder.pid)) {
-          try {
-            process.kill(holder.pid, 0);
-            alive = true;
-            if (holder.pid === process.pid) {
-              const procStart = Date.now() - Math.round(process.uptime() * 1000);
-              if (typeof holder.at === 'number' && holder.at < procStart) alive = false;
-            }
-          } catch (err) { alive = !!(err && err.code === 'EPERM'); }
-        }
-        if (!alive) {
-          const grave = `${lockPath}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
-          try { renameSync(lockPath, grave); try { unlinkSync(grave); } catch {} } catch {}
-        }
-      }
-      if (Date.now() - start > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pollMs);
     }
+    // 锁被占用：先判超时，再判陈旧接管，最后休眠；任一步失败都不会跳过超时。
+    if (Date.now() - start > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`);
+    let st = null;
+    try { st = statSync(lockPath); } catch { st = null; }
+    if (st && Date.now() - st.mtimeMs > staleMs) {
+      let holder = null;
+      try { holder = JSON.parse(readFileSync(lockPath, 'utf8')); } catch {}
+      if (!sameHolderAlive(holder)) {
+        const grave = `${lockPath}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
+        try { renameSync(lockPath, grave); try { unlinkSync(grave); } catch {} } catch {}
+      }
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`);
+    const left = Math.max(1, Math.min(pollMs, timeoutMs - (Date.now() - start)));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left);
   }
 }
 export function withFileLock(target, fn, options = {}) {
@@ -151,9 +192,9 @@ export function baseline({ task, files, dataDir, force = false }) {
   const rows = files.map((f) => {
     const h = hashFile(f);
     if (!h) throw new Error(`基线失败：读不到或不存在 ${f}`);
-    return { path: f, sha256: h };
+    return { path: f, abs: path.resolve(f), sha256: h };
   });
-  const snapshot = { task, at: new Date().toISOString(), files: rows };
+  const snapshot = { schemaVersion: 1, task, at: new Date().toISOString(), files: rows };
   let refusal = null;
   withFileLock(fp, () => {
     if (existsSync(fp) && !force) { refusal = `基线已存在：${task}（要覆盖加 force）`; return; }
@@ -167,12 +208,15 @@ export function drift({ task, dataDir }) {
   const bp = path.join(p.baselines, `${safeTask(task)}.json`);
   if (!existsSync(bp)) throw new Error(`无基线：${task}`);
   const base = JSON.parse(readFileSync(bp, 'utf8'));
+  const legacy = base.schemaVersion === undefined;
   const drifted = [];
   for (const f of base.files) {
-    const now = hashFile(f.path);
+    // 新基线带 abs，跨会话/跨工作目录都不受影响；旧基线只能按调用时 cwd 解析。
+    const target = typeof f.abs === 'string' && f.abs ? f.abs : path.resolve(f.path);
+    const now = hashFile(target);
     if (now !== f.sha256) drifted.push({ path: f.path, before: f.sha256, after: now });
   }
-  return { task, count: drifted.length, drifted };
+  return { task, count: drifted.length, drifted, legacy };
 }
 
 // ---- report structure validation (从 review-gate v5 移植) ----
@@ -220,8 +264,9 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   if (!Number.isInteger(bugs) || bugs < 0) throw new Error('bugs 必须是非负整数');
   if (!Number.isInteger(concerns) || concerns < 0) throw new Error('concerns 必须是非负整数');
   if (!['converged', 'not-converged'].includes(verdict)) throw new Error('verdict 只接受 converged | not-converged');
-  if (!existsSync(reportPath)) throw new Error(`报告不存在：${reportPath}`);
-  const reportBuf = readFileSync(reportPath);
+  const absReport = path.resolve(reportPath);
+  if (!existsSync(absReport)) throw new Error(`报告不存在：${reportPath}`);
+  const reportBuf = readFileSync(absReport);
   const text = reportBuf.toString('utf8');
 
   const conclusions = [];
@@ -248,7 +293,7 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   const evErrors = [];
   for (const b of bullets) {
     if (!EVIDENCE.test(b)) evErrors.push(`BUG 条目缺证据：${b.slice(0,50)}`);
-    else evErrors.push(...verifyEvidence(b, reportPath));
+    else evErrors.push(...verifyEvidence(b, absReport));
   }
   if (evErrors.length) throw new Error(`BUG 证据核验失败 ${evErrors.length} 条：${evErrors[0]}`);
   if (bullets.length !== bugs) throw new Error(`报告 BUG 条目数(${bullets.length}) 与 bugs(${bugs}) 不一致`);
@@ -260,7 +305,7 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
     if (cBullets.length !== concerns) throw new Error(`报告 CONCERN 条目数(${cBullets.length}) 与 concerns(${concerns}) 不一致`);
   }
 
-  const entry = { at: new Date().toISOString(), task, reviewer, bugs, concerns, verdict, reportPath, reportSha256: sha256Buffer(reportBuf) };
+  const entry = { at: new Date().toISOString(), task, reviewer, bugs, concerns, verdict, reportPath: absReport, reportSha256: sha256Buffer(reportBuf) };
   const line = JSON.stringify(entry) + '\n';
   mkdirSync(path.dirname(p.ledger), { recursive: true });
   withFileLock(p.ledger, () => {
@@ -326,4 +371,4 @@ export function classify({ files = [], linesAdded = 0, linesRemoved = 0, riskPat
   return { tier, review: true, maxRounds: policy.maxRounds, reviewer: policy.reviewer, free: policy.free, totalLines: total, files: norm.length, riskHits, reasons };
 }
 
-export const __test = { getSection, verifyEvidence, NO_BUG, EVIDENCE, paths, DOC_EXT, RISK_RE };
+export const __test = { getSection, verifyEvidence, NO_BUG, EVIDENCE, paths, DOC_EXT, RISK_RE, processStartMs };

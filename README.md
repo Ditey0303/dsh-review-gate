@@ -62,6 +62,8 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 
 默认写在 `~/.dsh/review-gate/`：`baselines/*.json` + `reviews.jsonl` + `receipts.jsonl`。可用 `dataDir` 覆盖。
 
+基线同时记录文件的原始路径与绝对路径（`schemaVersion: 1`），`op=drift` 因此不依赖当前工作目录；`op=add` 也把 `reportPath` 记成绝对路径。旧格式基线仍可读取，`op=drift` 会返回 `legacy: true`，建议重新抓一次基线。
+
 ## 适用
 
 - DSH 0.2.2-rc.5 及以上（测试于 0.3.0-rc.1）。

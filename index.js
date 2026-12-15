@@ -27,7 +27,7 @@ async function execute(args, exec) {
     }
     if (op === 'drift') {
       const r = drift({ task, dataDir });
-      return { ok: true, op, task: r.task, count: r.count, drifted: r.drifted };
+      return { ok: true, op, task: r.task, count: r.count, drifted: r.drifted, legacy: r.legacy };
     }
     if (op === 'add') {
       const r = add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir });
