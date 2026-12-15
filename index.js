@@ -8,11 +8,11 @@
  * 直接返回宿主断言接受的纯对象工具定义（含 output.render）。
  */
 import path from 'node:path';
-import { baseline, drift, status, add, list, classify } from './engine.mjs';
+import { baseline, drift, status, add, list, verifyHistory, classify } from './engine.mjs';
 
 export const inject = ['tools'];
 
-const OP = ['classify', 'baseline', 'drift', 'status', 'add', 'list'];
+const OP = ['classify', 'baseline', 'drift', 'status', 'add', 'list', 'verify'];
 
 // 回执日志写失败不影响本次写入，但必须让调用方看到，而不是静默成功。
 function withReceipt(result, receipt) {
@@ -57,11 +57,15 @@ async function execute(args, exec, cfg = {}) {
     }
     if (op === 'list') {
       const r = list({ dataDir, limit: limit ?? 10, task: task || null });
-      return { ok: true, op, total: r.total, badLines: r.badLines, entries: r.entries };
+      return { ok: true, op, total: r.total, badLines: r.badLines, badLineNumbers: r.badLineNumbers, entries: r.entries };
+    }
+    if (op === 'verify') {
+      const r = verifyHistory({ dataDir, limit: limit ?? 50, task: task || null });
+      return { ok: true, op, checked: r.checked, historyOk: r.ok, entries: r.entries, issues: r.issues };
     }
     return { ok: false, error: 'unreachable' };
   } catch (e) {
-    return { ok: false, op, error: String(e?.message || e) };
+    return { ok: false, op, code: e?.code || 'E_INTERNAL', error: String(e?.message || e) };
   }
 }
 
@@ -70,12 +74,12 @@ export async function apply(ctx, config = {}) {
   const tool = {
     name: 'review_gate',
     host: 'independent',
-    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移（可选 files 作本次申报清单，返回未申报漂移 unexpected 与基线未覆盖 untracked）；op=status 把基线时间、漂移、最近一次复核记录合成 gate.allowed 判定；op=add 校验并记账复核报告（报告须含 BUG 区块与「结论: converged|not-converged」，CONCERN 区块可选；每条 BUG 必带真实存在的文件:行号，证据按「绝对路径 → root → 报告所在目录」解析且只校验普通文件，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本（可按 task 过滤）。baseline/add 会返回 receipt（回读 verified、回执 logged），回执日志写失败时附 warning。',
+    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移（可选 files 作本次申报清单，返回未申报漂移 unexpected 与基线未覆盖 untracked）；op=status 把基线时间、复核快照与最近一次复核记录合成 gate.allowed 判定；op=add 校验并记账复核报告（报告须含 BUG 区块与「结论: converged|not-converged」，CONCERN 区块在 concerns>0 时必填；每条 BUG 必带真实存在的文件:行号，证据按「绝对路径 → root → 报告所在目录」解析且只校验普通文件，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本（可按 task 过滤，坏行返回行号）；op=verify 重新核对历史记录的报告哈希与复核后状态。baseline/add 会返回 receipt（回读 verified、回执 logged），回执日志写失败时附 warning。失败结果带 code（E_INPUT/E_TASK/E_BASELINE/E_REPORT/E_EVIDENCE/E_LEDGER/E_LOCK/E_INTERNAL）。',
     parameters: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: OP, description: 'classify | baseline | drift | status | add | list' },
-        task: { type: 'string', description: '任务名（baseline/drift/status/add 必填；list 可选作过滤条件；非法字符会被拒绝）' },
+        op: { type: 'string', enum: OP, description: 'classify | baseline | drift | status | add | list | verify' },
+        task: { type: 'string', description: '任务名（baseline/drift/status/add 必填；list/verify 可选作过滤条件；非法字符会被拒绝）' },
         files: { type: 'array', items: { type: 'string' }, description: 'classify 必填：改动文件路径列表；baseline 必填：要抓基线的文件路径列表；drift 可选：本次申报改动的文件清单' },
         linesAdded: { type: 'integer', description: 'classify 可选：新增行数（与 linesRemoved 合计为改动行数）' },
         linesRemoved: { type: 'integer', description: 'classify 可选：删除行数' },
@@ -87,7 +91,7 @@ export async function apply(ctx, config = {}) {
         bugs: { type: 'integer', description: 'add 必填：报告里的 BUG 条目数' },
         concerns: { type: 'integer', description: 'add 必填：报告里的 CONCERN 条目数' },
         verdict: { type: 'string', enum: ['converged', 'not-converged'], description: 'add 必填：结论' },
-        limit: { type: 'integer', description: 'list 可选：最近 N 条，默认 10' },
+        limit: { type: 'integer', description: 'list 可选：最近 N 条，默认 10；verify 可选：核对最近 N 条，默认 50' },
         dataDir: { type: 'string', description: '可选：数据目录，默认装配 config.dataDir 或 ~/.dsh/review-gate' },
       },
       required: ['op'],

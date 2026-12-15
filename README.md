@@ -27,7 +27,8 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 - `op=drift, task=xxx, files=[...]` — 比对漂移；`files` 可选，传本次申报改动的清单
 - `op=status, task=xxx` — 组合判定：基线时间 + 复核快照 + 最近一次复核记录 → `gate.allowed`
 - `op=add, task=xxx, reviewer=provider/model, reportPath=..., bugs=N, concerns=N, verdict=converged|not-converged` — 记账复核报告
-- `op=list, limit=10, task=xxx` — 查复核账本（可按任务过滤）
+- `op=list, limit=10, task=xxx` — 查复核账本（可按任务过滤，坏行返回 `badLineNumbers`）
+- `op=verify, task=xxx, limit=50` — 复核历史：重算报告哈希、检查复核后文件是否又变过
 
 ## 交付前判定（status）
 
@@ -83,7 +84,9 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 
 `op=baseline` 与 `op=add` 会返回 `receipt: { verified, logged, bytes }`：`verified` 表示写入后回读哈希一致，`logged` 表示回执日志是否落盘。回执日志写失败不影响本次写入，但结果里会附 `warning`。
 
+失败结果统一带 `code`：`E_INPUT`（参数/输入非法）、`E_TASK`（任务名非法）、`E_BASELINE`（无基线或基线损坏）、`E_REPORT`（报告缺失或结构不符）、`E_EVIDENCE`（证据核验失败）、`E_LEDGER`（账本写入/回读失败）、`E_LOCK`（等待文件锁超时）、`E_INTERNAL`（其它）。
+
 ## 适用
 
-- DSH 0.2.2-rc.5 及以上（测试于 0.3.0-rc.1）。
+- DSH 0.2.2-rc.5 及以上（测试于 0.3.0-rc.1）；Node 18 及以上。
 - 无外部依赖，纯 Node；不联网、不上传任何数据。

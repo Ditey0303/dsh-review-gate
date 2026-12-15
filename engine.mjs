@@ -19,6 +19,9 @@ import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import { homedir } from 'node:os';
 
+// 统一带 code 的错误，便于 Agent 按类型自纠错。
+function fail(code, message) { const e = new Error(message); e.code = code; return e; }
+
 export const sha256Buffer = (buf) => createHash('sha256').update(buf).digest('hex');
 
 export function hashFile(file) {
@@ -118,7 +121,7 @@ export function acquireLock(target, { timeoutMs = 5000, pollMs = 50, staleMs = 3
       if (e.code !== 'EEXIST') throw e;
     }
     // 锁被占用：先判超时，再判陈旧接管，最后休眠；任一步失败都不会跳过超时。
-    if (Date.now() - start > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`);
+    if (Date.now() - start > timeoutMs) throw fail('E_LOCK', `等待文件锁超时：${lockPath}`);
     let st = null;
     try { st = statSync(lockPath); } catch { st = null; }
     if (st && Date.now() - st.mtimeMs > staleMs) {
@@ -129,7 +132,7 @@ export function acquireLock(target, { timeoutMs = 5000, pollMs = 50, staleMs = 3
         try { renameSync(lockPath, grave); try { unlinkSync(grave); } catch {} } catch {}
       }
     }
-    if (Date.now() - start > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`);
+    if (Date.now() - start > timeoutMs) throw fail('E_LOCK', `等待文件锁超时：${lockPath}`);
     const left = Math.max(1, Math.min(pollMs, timeoutMs - (Date.now() - start)));
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left);
   }
@@ -157,7 +160,7 @@ export function writeWithReceipt(file, content, options = {}) {
     const want = sha256Buffer(data);
     const before = hashFile(file);
     const exp = typeof expectedBefore === 'string' ? expectedBefore.trim().toLowerCase() : expectedBefore;
-    if (exp !== undefined && before !== exp) throw new Error(`写前内容已变：${file} 期望 ${String(exp).slice(0,12)}… 实际 ${String(before).slice(0,12)}…`);
+    if (exp !== undefined && before !== exp) throw fail('E_LEDGER', `写前内容已变：${file} 期望 ${String(exp).slice(0,12)}… 实际 ${String(before).slice(0,12)}…`);
     const originalBuf = before === null ? null : readFileSync(file);
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0,8)}.tmp`;
     const tfd = openSync(tmp, 'w');
@@ -182,7 +185,7 @@ export function writeWithReceipt(file, content, options = {}) {
       const res = appendReceipt(receipt, logPath || paths().receipts);
       receipt.logged = res.logged; receipt.logError = res.logError;
     }
-    if (!receipt.verified) throw new Error(`回读不一致：${file} 写入 ${want.slice(0,12)}…，读回 ${String(after).slice(0,12)}…`);
+    if (!receipt.verified) throw fail('E_LEDGER', `回读不一致：${file} 写入 ${want.slice(0,12)}…，读回 ${String(after).slice(0,12)}…`);
     return receipt;
   } finally { if (release) release(); }
 }
@@ -231,25 +234,25 @@ export function appendLine(file, line, { logPath } = {}) {
       const res = appendReceipt(receipt, logPath || paths().receipts);
       receipt.logged = res.logged; receipt.logError = res.logError;
     }
-    if (!verified) throw new Error(`回读不一致：${file} 追加 ${want.slice(0,12)}…，读回 ${String(actual).slice(0,12)}…`);
+    if (!verified) throw fail('E_LEDGER', `回读不一致：${file} 追加 ${want.slice(0,12)}…，读回 ${String(actual).slice(0,12)}…`);
     return receipt;
   } finally { release(); }
 }
 
 function safeTask(task) {
-  if (!task || /[\/\\:*?"<>|]/.test(task) || task === '.' || task === '..' || task.includes('..')) throw new Error(`非法任务名：${task}`);
+  if (!task || /[\/\\:*?"<>|]/.test(task) || task === '.' || task === '..' || task.includes('..')) throw fail('E_TASK', `非法任务名：${task}`);
   return encodeURIComponent(task);
 }
 
 // ---- baseline / drift ----
 export function baseline({ task, files, dataDir, force = false }) {
-  if (!Array.isArray(files) || !files.length) throw new Error('缺 files');
+  if (!Array.isArray(files) || !files.length) throw fail('E_INPUT', '缺 files');
   const p = paths(dataDir);
   const fp = path.join(p.baselines, `${safeTask(task)}.json`);
   mkdirSync(p.baselines, { recursive: true });
   const rows = files.map((f) => {
     const h = hashFile(f);
-    if (!h) throw new Error(`基线失败：读不到或不存在 ${f}`);
+    if (!h) throw fail('E_BASELINE', `基线失败：读不到或不存在 ${f}`);
     return { path: f, abs: path.resolve(f), sha256: h };
   });
   const snapshot = { schemaVersion: 1, task, at: new Date().toISOString(), files: rows };
@@ -259,16 +262,16 @@ export function baseline({ task, files, dataDir, force = false }) {
     if (existsSync(fp) && !force) { refusal = `基线已存在：${task}（要覆盖加 force）`; return; }
     receipt = writeWithReceipt(fp, JSON.stringify(snapshot, null, 2) + '\n', { lock: false, logPath: p.receipts });
   });
-  if (refusal) throw new Error(refusal);
+  if (refusal) throw fail('E_BASELINE', refusal);
   return { ...snapshot, receipt: receiptInfo(receipt) };
 }
 export function drift({ task, dataDir, files: declared } = {}) {
   const p = paths(dataDir);
   const bp = path.join(p.baselines, `${safeTask(task)}.json`);
-  if (!existsSync(bp)) throw new Error(`无基线：${task}`);
+  if (!existsSync(bp)) throw fail('E_BASELINE', `无基线：${task}`);
   let base;
-  try { base = JSON.parse(readFileSync(bp, 'utf8')); } catch (e) { throw new Error(`基线文件损坏：${bp} — ${e.message}`); }
-  if (!base || !Array.isArray(base.files)) throw new Error(`基线文件格式不对：${bp}`);
+  try { base = JSON.parse(readFileSync(bp, 'utf8')); } catch (e) { throw fail('E_BASELINE', `基线文件损坏：${bp} — ${e.message}`); }
+  if (!base || !Array.isArray(base.files)) throw fail('E_BASELINE', `基线文件格式不对：${bp}`);
   const legacy = base.schemaVersion === undefined;
   const declaredNorm = Array.isArray(declared) ? declared.map((f) => String(f)) : null;
   const declaredSet = declaredNorm ? new Set(declaredNorm.map((f) => path.resolve(f))) : null;
@@ -367,15 +370,15 @@ function verifyEvidence(bullet, reportPath, { root = null, maxBytes = MAX_EVIDEN
 
 export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir, root }) {
   const p = paths(dataDir);
-  if (!task || !reviewer || !reportPath) throw new Error('缺 task / reviewer / reportPath');
-  if (!Number.isInteger(bugs) || bugs < 0) throw new Error('bugs 必须是非负整数');
-  if (!Number.isInteger(concerns) || concerns < 0) throw new Error('concerns 必须是非负整数');
-  if (!['converged', 'not-converged'].includes(verdict)) throw new Error('verdict 只接受 converged | not-converged');
+  if (!task || !reviewer || !reportPath) throw fail('E_INPUT', '缺 task / reviewer / reportPath');
+  if (!Number.isInteger(bugs) || bugs < 0) throw fail('E_INPUT', 'bugs 必须是非负整数');
+  if (!Number.isInteger(concerns) || concerns < 0) throw fail('E_INPUT', 'concerns 必须是非负整数');
+  if (!['converged', 'not-converged'].includes(verdict)) throw fail('E_INPUT', 'verdict 只接受 converged | not-converged');
   const absReport = path.resolve(reportPath);
   let reportStat;
-  try { reportStat = statSync(absReport); } catch { throw new Error(`报告不存在：${reportPath}`); }
-  if (!reportStat.isFile()) throw new Error(`报告不是普通文件：${reportPath}`);
-  if (reportStat.size > MAX_EVIDENCE_BYTES) throw new Error(`报告过大（超过 ${MAX_EVIDENCE_BYTES} 字节）：${reportPath}`);
+  try { reportStat = statSync(absReport); } catch { throw fail('E_REPORT', `报告不存在：${reportPath}`); }
+  if (!reportStat.isFile()) throw fail('E_REPORT', `报告不是普通文件：${reportPath}`);
+  if (reportStat.size > MAX_EVIDENCE_BYTES) throw fail('E_REPORT', `报告过大（超过 ${MAX_EVIDENCE_BYTES} 字节）：${reportPath}`);
   const reportBuf = readFileSync(absReport);
   const text = reportBuf.toString('utf8');
 
@@ -386,34 +389,34 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
       const m = l.match(/^\s{0,3}(?:#{1,6}\s+)?(?:[-*]\s*)?\*{0,2}结论\*{0,2}\s*[:：]\s*\*{0,2}\s*(not-converged|converged)\b/i);
       if (m) conclusions.push(m[1].toLowerCase());
   } }
-  if (!conclusions.length) throw new Error('报告缺少行首「结论: converged|not-converged」');
-  if (new Set(conclusions).size !== 1) throw new Error('报告出现多个互相矛盾的结论');
-  if (conclusions[0] !== verdict) throw new Error(`报告结论(${conclusions[0]}) 与 verdict(${verdict}) 不一致`);
+  if (!conclusions.length) throw fail('E_REPORT', '报告缺少行首「结论: converged|not-converged」');
+  if (new Set(conclusions).size !== 1) throw fail('E_REPORT', '报告出现多个互相矛盾的结论');
+  if (conclusions[0] !== verdict) throw fail('E_REPORT', `报告结论(${conclusions[0]}) 与 verdict(${verdict}) 不一致`);
 
   const bugSection = getSection(text, 'BUG');
-  if (bugSection === null) throw new Error('报告缺少「## BUG」区块');
+  if (bugSection === null) throw fail('E_REPORT', '报告缺少「## BUG」区块');
   const bullets = [];
   for (const rawLine of bugSection.split(/\r?\n/)) {
     if (!rawLine.trim()) continue;
     const t = rawLine.trim();
     if (/^[-*•]\s+/.test(t)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
     if (/^\s+/.test(rawLine)) { if (!NO_BUG.test(t)) bullets.push(t); continue; }
-    throw new Error(`BUG 区块出现非条目正文：${t.slice(0,50)}`);
+    throw fail('E_REPORT', `BUG 区块出现非条目正文：${t.slice(0,50)}`);
   }
   const evErrors = [];
   for (const b of bullets) {
     if (!findEvidence(b).length) evErrors.push(`BUG 条目缺证据：${b.slice(0,50)}`);
     else evErrors.push(...verifyEvidence(b, absReport, { root }));
   }
-  if (evErrors.length) throw new Error(`BUG 证据核验失败 ${evErrors.length} 条：${evErrors[0]}`);
-  if (bullets.length !== bugs) throw new Error(`报告 BUG 条目数(${bullets.length}) 与 bugs(${bugs}) 不一致`);
-  if (verdict === 'converged' && bullets.length > 0) throw new Error('converged 的报告不允许存在 BUG 条目');
+  if (evErrors.length) throw fail('E_EVIDENCE', `BUG 证据核验失败 ${evErrors.length} 条：${evErrors[0]}`);
+  if (bullets.length !== bugs) throw fail('E_REPORT', `报告 BUG 条目数(${bullets.length}) 与 bugs(${bugs}) 不一致`);
+  if (verdict === 'converged' && bullets.length > 0) throw fail('E_REPORT', 'converged 的报告不允许存在 BUG 条目');
 
   const cSection = getSection(text, 'CONCERN');
-  if (concerns > 0 && cSection === null) throw new Error(`报告缺少「## CONCERN」区块，但 concerns=${concerns}`);
+  if (concerns > 0 && cSection === null) throw fail('E_REPORT', `报告缺少「## CONCERN」区块，但 concerns=${concerns}`);
   if (cSection !== null) {
     const cBullets = cSection.split(/\r?\n/).map((l)=>l.trim()).filter((t)=>/^[-*•]\s+/.test(t) && !NO_BUG.test(t));
-    if (cBullets.length !== concerns) throw new Error(`报告 CONCERN 条目数(${cBullets.length}) 与 concerns(${concerns}) 不一致`);
+    if (cBullets.length !== concerns) throw fail('E_REPORT', `报告 CONCERN 条目数(${cBullets.length}) 与 concerns(${concerns}) 不一致`);
   }
 
   // 复核时快照基线文件当前哈希：status 用它判断「复核之后是否又改过」。
@@ -439,14 +442,16 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
 
 // 分块顺序扫描账本：内存只保留最后 limit 条，不再整文件读成一个大字符串。
 function scanLedger(file, { limit = Infinity, task = null } = {}) {
-  let total = 0, badLines = 0;
+  let total = 0, badLines = 0, lineNo = 0;
+  const badLineNumbers = [];
   const ring = [];
   const decoder = new StringDecoder('utf8');
   let carry = '';
   const consume = (line) => {
+    lineNo += 1;
     if (!line.trim()) return;
     let obj;
-    try { obj = JSON.parse(line); } catch { badLines += 1; return; }
+    try { obj = JSON.parse(line); } catch { badLines += 1; badLineNumbers.push(lineNo); return; }
     if (task && obj.task !== task) return;
     total += 1;
     ring.push(obj);
@@ -468,22 +473,46 @@ function scanLedger(file, { limit = Infinity, task = null } = {}) {
     carry += decoder.end();
     if (carry) consume(carry);
   } finally { closeSync(fd); }
-  return { total, badLines, entries: ring };
+  return { total, badLines, badLineNumbers, entries: ring };
 }
 
 export function list({ dataDir, limit = 10, task = null } = {}) {
   const p = paths(dataDir);
-  if (!Number.isInteger(limit) || limit < 1) throw new Error('limit 必须是正整数');
-  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0 };
+  if (!Number.isInteger(limit) || limit < 1) throw fail('E_INPUT', 'limit 必须是正整数');
+  if (task !== null && typeof task !== 'string') throw fail('E_INPUT', 'task 过滤只接受字符串');
+  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0, badLineNumbers: [] };
   const res = withFileLock(p.ledger, () => scanLedger(p.ledger, { limit, task }), { timeoutMs: 3000 });
-  return { total: res.total, entries: res.entries, badLines: res.badLines };
+  return { total: res.total, entries: res.entries, badLines: res.badLines, badLineNumbers: res.badLineNumbers };
+}
+
+// 复核历史：重新核对每条记录的「报告是否还在、内容是否被换、复核后文件是否又变了」。
+export function verifyHistory({ task = null, dataDir, limit = 50 } = {}) {
+  if (!Number.isInteger(limit) || limit < 1) throw fail('E_INPUT', 'limit 必须是正整数');
+  const rows = list({ dataDir, limit, task }).entries;
+  const issues = [];
+  const entries = rows.map((e) => {
+    let reportExists = false, reportHashOk = false;
+    try {
+      const st = statSync(e.reportPath);
+      reportExists = st.isFile();
+      if (reportExists) reportHashOk = hashFile(e.reportPath) === e.reportSha256;
+    } catch { reportExists = false; }
+    const stateChanged = Array.isArray(e.state)
+      ? e.state.filter((s) => hashFile(typeof s.abs === 'string' && s.abs ? s.abs : path.resolve(s.path)) !== s.sha256).map((s) => s.path)
+      : [];
+    if (!reportExists) issues.push(`${e.task}@${e.at}：报告文件已不存在（${e.reportPath}）`);
+    else if (!reportHashOk) issues.push(`${e.task}@${e.at}：报告内容与入账哈希不一致`);
+    if (stateChanged.length) issues.push(`${e.task}@${e.at}：复核后文件又发生变化（${stateChanged.slice(0, 3).join(', ')}）`);
+    return { at: e.at, task: e.task, reviewer: e.reviewer, verdict: e.verdict, reportExists, reportHashOk, stateChanged };
+  });
+  return { checked: entries.length, ok: issues.length === 0, entries, issues };
 }
 
 // 组合判定：把基线、复核快照与最近一次复核记录串成一个可核对的结论。
 // 注意：正常流程是「先基线 → 改动 → 复核」，所以基线漂移本身不是问题；
 // 真正要看的是复核之后文件有没有再变（复核时快照）。
 export function status({ task, dataDir } = {}) {
-  if (!task) throw new Error('缺 task');
+  if (!task) throw fail('E_INPUT', '缺 task');
   const p = paths(dataDir);
   const bp = path.join(p.baselines, `${safeTask(task)}.json`);
   if (!existsSync(bp)) {
@@ -525,14 +554,34 @@ export function status({ task, dataDir } = {}) {
 const DOC_EXT = /\.(md|markdown|txt|rst|adoc|log|svg|png|jpe?g|webp|gif)$/i;
 const RISK_RE = /(^|[\/\\])(auth|authn|authz|permission|security|payment|billing|credential|secret|migrat|deploy|release)([\/\\._-]|$)|review-gate|purge|patch\.mjs|receipt\.mjs|cordis\.patch\.yml|schedule|\.env/i;
 
-export function classify({ files = [], linesAdded = 0, linesRemoved = 0, riskPaths } = {}) {
-  const norm = files.map((f) => typeof f === 'string' ? { path: f, added: 0, removed: 0 } : { path: f.path || '', added: Number(f.added) || 0, removed: Number(f.removed) || 0 });
-  if (!norm.length) throw new Error('classify 需要 files');
-  const added = Number(linesAdded) || 0;
-  const removed = Number(linesRemoved) || 0;
-  const total = added + removed || norm.reduce((s, f) => s + f.added + f.removed, 0);
-  const riskRe = Array.isArray(riskPaths) && riskPaths.length ? new RegExp(riskPaths.join('|'), 'i') : RISK_RE;
-  const riskHits = norm.filter((f) => riskRe.test(f.path)).map((f) => f.path);
+export function classify({ files = [], linesAdded, linesRemoved, riskPaths } = {}) {
+  if (!Array.isArray(files) || !files.length) throw fail('E_INPUT', 'classify 需要 files');
+  const norm = files.map((f) => {
+    const raw = typeof f === 'string' ? f : (f && typeof f === 'object' ? f.path : '');
+    if (typeof raw !== 'string' || !raw.trim()) throw fail('E_INPUT', 'classify 的 files 含空路径');
+    const added = f && typeof f === 'object' ? Math.max(0, Number(f.added) || 0) : 0;
+    const removed = f && typeof f === 'object' ? Math.max(0, Number(f.removed) || 0) : 0;
+    return { path: raw.trim(), added, removed };
+  });
+  const lineCount = (v, name) => {
+    if (v === undefined) return undefined;
+    if (!Number.isInteger(v) || v < 0) throw fail('E_INPUT', `${name} 必须是非负整数`);
+    return v;
+  };
+  const added = lineCount(linesAdded, 'linesAdded');
+  const removed = lineCount(linesRemoved, 'linesRemoved');
+  // 显式传了行数就按传入值算；完全没传才回退到按文件求和。
+  const total = added === undefined && removed === undefined
+    ? norm.reduce((s, f) => s + f.added + f.removed, 0)
+    : (added || 0) + (removed || 0);
+  // riskPaths 逐个编译：坏正则直接报 E_INPUT，不会拼成大正则后一处出错全盘失效。
+  const riskMatchers = Array.isArray(riskPaths) && riskPaths.length
+    ? riskPaths.map((p) => {
+        if (typeof p !== 'string' || !p) throw fail('E_INPUT', 'riskPaths 只接受非空字符串');
+        try { return new RegExp(p, 'i'); } catch (e) { throw fail('E_INPUT', `riskPaths 正则编译失败：${p} — ${e.message}`); }
+      })
+    : [RISK_RE];
+  const riskHits = norm.filter((f) => riskMatchers.some((re) => re.test(f.path))).map((f) => f.path);
   const codeFiles = norm.filter((f) => !DOC_EXT.test(f.path));
   if (!codeFiles.length) {
     return { tier: 'T0', review: false, maxRounds: 0, reviewer: null, free: true, totalLines: total, files: norm.length, riskHits, reasons: ['仅文档/资源变更，不过门'] };

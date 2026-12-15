@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  baseline, drift, status, add, list, acquireLock, hashFile, __test,
+  baseline, drift, status, add, list, verifyHistory, classify, acquireLock, hashFile, __test,
 } from '../engine.mjs';
 import { apply } from '../index.js';
 
@@ -677,6 +677,7 @@ test('坏行计入 badLines，不影响合法条目与尾部读取', () => {
   const r = list({ dataDir, limit: 5 });
   assert.equal(r.total, 2);
   assert.equal(r.badLines, 1);
+  assert.deepEqual(r.badLineNumbers, [2]);
   assert.deepEqual(r.entries.map((e) => e.task), ['ok-1', 'ok-2']);
 });
 
@@ -784,4 +785,109 @@ test('list 在账本不存在时也校验 limit', () => {
   const dataDir = tmp('rg-data-');
   assert.throws(() => list({ dataDir, limit: 0 }), /limit 必须是正整数/);
   assert.throws(() => list({ dataDir, limit: 1.5 }), /limit 必须是正整数/);
+  assert.throws(() => list({ dataDir, task: 1 }), { code: 'E_INPUT' });
+});
+
+// ---------------- P2-12：classify 输入校验 ----------------
+
+test('classify 拒绝空路径、负行数与坏 riskPaths', () => {
+  assert.throws(() => classify({ files: [] }), { code: 'E_INPUT' });
+  assert.throws(() => classify({ files: [''] }), /含空路径/);
+  assert.throws(() => classify({ files: ['a.js', { path: '  ' }] }), /含空路径/);
+  assert.throws(() => classify({ files: ['a.js'], linesAdded: -1 }), /linesAdded/);
+  assert.throws(() => classify({ files: ['a.js'], linesRemoved: 1.5 }), /linesRemoved/);
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: ['a(b'] }), /正则编译失败/);
+  assert.throws(() => classify({ files: ['a.js'], riskPaths: [0] }), /非空字符串/);
+});
+
+test('classify 显式 0 行不再回退到按文件求和', () => {
+  const explicit = classify({ files: [{ path: 'a.js', added: 500, removed: 0 }], linesAdded: 0, linesRemoved: 0 });
+  assert.equal(explicit.totalLines, 0);
+  assert.equal(explicit.tier, 'T1');
+
+  const auto = classify({ files: [{ path: 'a.js', added: 500, removed: 0 }] });
+  assert.equal(auto.totalLines, 500);
+  assert.equal(auto.tier, 'T3');
+});
+
+test('classify 自定义 riskPaths 命中生效', () => {
+  const r = classify({ files: ['a/x.js'], riskPaths: ['a/'] });
+  assert.equal(r.tier, 'T2');
+  assert.deepEqual(r.riskHits, ['a/x.js']);
+});
+
+// ---------------- P2-13：错误 code、坏行行号、verify ----------------
+
+test('各类失败都带稳定 code，工具入口透出', async () => {
+  assert.throws(() => baseline({ files: [] }), { code: 'E_INPUT' });
+  assert.throws(() => drift({ task: 'nope', dataDir: tmp('rg-data-') }), { code: 'E_BASELINE' });
+  assert.throws(() => add({ task: 'x', reviewer: 'y', reportPath: '/nope.md', bugs: 0, concerns: 0, verdict: 'converged', dataDir: tmp('rg-data-') }), { code: 'E_REPORT' });
+
+  const tools = [];
+  await apply({ tools: { register: (t) => tools.push(t) } }, { dataDir: tmp('rg-data-') });
+  const res = await tools[0].execute({ op: 'baseline', task: 'x', files: [] });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'E_INPUT');
+});
+
+test('verify 未篡改时通过，报告被改/被删或复核后又改文件时报出', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const file = path.join(proj, 'a.js');
+  writeFileSync(file, '1\n2\n');
+  process.chdir(proj);
+  baseline({ task: 'v', files: ['a.js'], dataDir });
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  add({ task: 'v', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+
+  let r = verifyHistory({ dataDir });
+  assert.equal(r.checked, 1);
+  assert.equal(r.ok, true, JSON.stringify(r.issues));
+  assert.equal(r.entries[0].reportHashOk, true);
+  assert.deepEqual(r.entries[0].stateChanged, []);
+
+  writeFileSync(file, '1\n2\n3\n');
+  r = verifyHistory({ dataDir });
+  assert.equal(r.ok, false);
+  assert.match(r.issues.join('|'), /复核后文件又发生变化/);
+
+  writeFileSync(report, '## BUG\n- 无\n结论: converged\n（事后补写）\n');
+  r = verifyHistory({ dataDir });
+  assert.match(r.issues.join('|'), /报告内容与入账哈希不一致/);
+
+  rmSync(report);
+  r = verifyHistory({ dataDir });
+  assert.match(r.issues.join('|'), /报告文件已不存在/);
+});
+
+test('工具入口 verify 输出 historyOk 与 issues', async () => {
+  const tools = [];
+  const dataDir = tmp('rg-data-');
+  await apply({ tools: { register: (t) => tools.push(t) } }, { dataDir });
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  process.chdir(proj);
+  await tools[0].execute({ op: 'baseline', task: 'iv', files: ['a.js'] });
+  const added = await tools[0].execute({ op: 'add', task: 'iv', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged' });
+  assert.equal(added.ok, true, added.error);
+
+  const res = await tools[0].execute({ op: 'verify', task: 'iv' });
+  assert.equal(res.ok, true);
+  assert.equal(res.checked, 1);
+  assert.equal(res.historyOk, true);
+  assert.deepEqual(res.issues, []);
+});
+
+// ---------------- P2-14：发布面 ----------------
+
+test('发布面：engines.node 与 files 覆盖入口文件', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.engines.node, '>=18');
+  assert.match(pkg.engines.dsh, />=0\.2\.2-rc\.5 <0\.4\.0/);
+  assert.equal(pkg.scripts.test, 'node --test');
+  assert.equal(pkg.exports['.'], './index.js');
+  for (const f of ['index.js', 'engine.mjs', 'cordis.patch.yml', 'docs', 'locale/*.json']) {
+    assert.ok(pkg.files.includes(f), `files 应包含 ${f}`);
+  }
 });
