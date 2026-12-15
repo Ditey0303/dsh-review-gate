@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Review gate",
+    "description": "Baseline, drift checks, and an evidence-checked review ledger before you call a change done. BUGs must cite a real file:line; converged forbids BUGs.",
+    "detail": "docs/DETAIL.md"
+  }
+}

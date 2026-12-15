@@ -1,0 +1,81 @@
+/**
+ * dsh-review-gate — Host plugin.
+ * Registers the `review_gate` tool: classify / baseline / drift / add / list,
+ * backed by engine.mjs (pure Node, read-back receipts + cross-process lock).
+ *
+ * 注意：本插件通过本地目录链接安装（pnpm link），Node 从源码目录解析依赖，
+ * 拿不到宿主 profile 的 @deepseek-ai/dsh-tools，因此不 import defineTool，
+ * 直接返回宿主断言接受的纯对象工具定义（含 output.render）。
+ */
+import { baseline, drift, add, list, classify } from './engine.mjs';
+
+export const inject = ['tools'];
+
+const OP = ['classify', 'baseline', 'drift', 'add', 'list'];
+
+async function execute(args, exec) {
+  const { op, task, files, reviewer, reportPath, bugs, concerns, verdict, limit, dataDir, linesAdded, linesRemoved, riskPaths } = args ?? {};
+  if (!OP.includes(op)) return { ok: false, error: `op 只接受 ${OP.join(' / ')}` };
+  try {
+    if (op === 'classify') {
+      const r = classify({ files, linesAdded, linesRemoved, riskPaths });
+      return { ok: true, op, ...r };
+    }
+    if (op === 'baseline') {
+      const r = baseline({ task, files, dataDir, force: !!(args && args.force) });
+      return { ok: true, op, task: r.task, files: r.files.length, at: r.at };
+    }
+    if (op === 'drift') {
+      const r = drift({ task, dataDir });
+      return { ok: true, op, task: r.task, count: r.count, drifted: r.drifted };
+    }
+    if (op === 'add') {
+      const r = add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir });
+      return { ok: true, op, task: r.task, verdict: r.verdict, at: r.at };
+    }
+    if (op === 'list') {
+      const r = list({ dataDir, limit: limit ?? 10 });
+      return { ok: true, op, total: r.total, badLines: r.badLines, entries: r.entries };
+    }
+    return { ok: false, error: 'unreachable' };
+  } catch (e) {
+    return { ok: false, op, error: String(e?.message || e) };
+  }
+}
+
+export async function apply(ctx, config = {}) {
+  const tool = {
+    name: 'review_gate',
+    host: 'independent',
+    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移；op=add 校验并记账复核报告（报告须含 BUG/CONCERN 区块与「结论: converged|not-converged」，每条 BUG 必带真实存在的文件:行号，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本。',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: OP, description: 'classify | baseline | drift | add | list' },
+        task: { type: 'string', description: '任务名（baseline/drift/add 必填；非法字符会被拒绝）' },
+        files: { type: 'array', items: { type: 'string' }, description: 'classify 必填：改动文件路径列表；baseline 必填：要抓基线的文件路径列表' },
+        linesAdded: { type: 'integer', description: 'classify 可选：新增行数（与 linesRemoved 合计为改动行数）' },
+        linesRemoved: { type: 'integer', description: 'classify 可选：删除行数' },
+        riskPaths: { type: 'array', items: { type: 'string' }, description: 'classify 可选：额外的风险路径正则列表' },
+        force: { type: 'boolean', description: 'baseline 覆盖已有基线' },
+        reviewer: { type: 'string', description: 'add 必填：复核者 provider/model' },
+        reportPath: { type: 'string', description: 'add 必填：复核报告文件路径' },
+        bugs: { type: 'integer', description: 'add 必填：报告里的 BUG 条目数' },
+        concerns: { type: 'integer', description: 'add 必填：报告里的 CONCERN 条目数' },
+        verdict: { type: 'string', enum: ['converged', 'not-converged'], description: 'add 必填：结论' },
+        limit: { type: 'integer', description: 'list 可选：最近 N 条，默认 10' },
+        dataDir: { type: 'string', description: '可选：数据目录，默认 ~/.dsh/review-gate' },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
+      },
+    },
+    execute,
+  };
+  ctx.tools.register(tool);
+}

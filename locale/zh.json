@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "独立复核门",
+    "description": "重大改动交付前抓基线、查漂移、把换模型复核结果连同证据记账。BUG 必须带真实存在的文件:行号，converged 不允许 BUG。",
+    "detail": "docs/DETAIL.md"
+  }
+}

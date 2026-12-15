@@ -1,0 +1,42 @@
+{
+  "name": "dsh-review-gate",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Independent review gate for DSH: baseline/drift, evidence-checked review ledger, read-back receipts.",
+  "license": "MIT",
+  "author": "dsh-review-gate contributors",
+  "homepage": "https://github.com/Ditey0303/dsh-review-gate#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ditey0303/dsh-review-gate.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "review-gate",
+    "code-review",
+    "agent"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "engine.mjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.4.0"
+  }
+}

@@ -1,0 +1,6 @@
+- insert:
+    - id: review-gate
+      name: 'dsh-review-gate'
+      config:
+        dataDir: ''
+        reviewer: 'workbuddy/deepseek-v4-pro'
