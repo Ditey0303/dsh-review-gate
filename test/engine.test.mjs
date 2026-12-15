@@ -473,6 +473,7 @@ test('status 串起基线、复核快照与复核记录', () => {
   assert.equal(r.gate.allowed, true, JSON.stringify(r.gate.reasons));
   assert.equal(r.drift.count, 1);
   assert.equal(r.review.task, 'g');
+  assert.ok(Array.isArray(r.review.state) && r.review.state.length === 1, '应记录复核快照');
 
   // 复核之后又改：状态快照不一致，必须拒绝。
   writeFileSync(file, '1\n2\n3\n4\n');
@@ -754,4 +755,33 @@ test('报告使用 ## BUGS 标题也能正常入账', () => {
   const report = writeReport(proj, '## BUGS\n- 无\n## CONCERNS\n- 无\n结论: converged\n');
   const entry = add({ task: 'plural', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
   assert.equal(entry.verdict, 'converged');
+});
+
+// ---------------- P1 自查修复 ----------------
+
+test('concerns>0 但报告缺 CONCERN 区块时报错', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  assert.throws(
+    () => add({ task: 'miss-concern', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 2, verdict: 'converged', dataDir }),
+    /缺少「## CONCERN」区块/,
+  );
+});
+
+test('裸路径前黏了中文正文时仍能解析到真实文件', () => {
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), 'a\nb\n');
+  const bullet = '- 这说明a.js:2';
+  assert.deepEqual(findEvidence(bullet), [{ path: '这说明a.js', line: 2 }]);
+  assert.deepEqual(verifyEvidence(bullet, path.join(proj, 'r.md'), { root: proj }), []);
+
+  const missing = '- 这说明nope.js:2';
+  assert.match(verifyEvidence(missing, path.join(proj, 'r.md'), { root: proj })[0], /引用的文件不存在/);
+});
+
+test('list 在账本不存在时也校验 limit', () => {
+  const dataDir = tmp('rg-data-');
+  assert.throws(() => list({ dataDir, limit: 0 }), /limit 必须是正整数/);
+  assert.throws(() => list({ dataDir, limit: 1.5 }), /limit 必须是正整数/);
 });

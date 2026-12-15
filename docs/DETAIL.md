@@ -12,7 +12,7 @@ Agent 的交付经常停在「我检查过了」这句话上。这个插件把�
 
 ## 关键规则
 
-- 报告必须含 `## BUG` 区块和一行「结论: converged|not-converged」；`## CONCERN` 区块可选，写了才校验条目数。
+- 报告必须含 `## BUG` 区块和一行「结论: converged|not-converged」；`## CONCERN` 区块在 `concerns>0` 时必须存在，`concerns=0` 时可省略。
 - 每条 BUG 必须写 `文件.扩展名:行号`，文件要真实存在、行号在范围内。证据按「绝对路径 → `root`（可选）→ 报告所在目录」解析，不依赖当前工作目录；只校验普通文件，超大文件跳过行号校验。带空格的路径用反引号或引号包起来。
 - BUG 条目数与传入的 `bugs` 必须一致；`converged` 时不能有 BUG。
 - CONCERN 条目数与 `concerns` 一致；`- 无`、`- 没有发现问题`、`- none found` 等写法视为 0 条。

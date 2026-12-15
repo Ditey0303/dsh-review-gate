@@ -25,7 +25,7 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 - `op=classify, files=[...], linesAdded=N, linesRemoved=N` — **先定档**（见下）
 - `op=baseline, task=xxx, files=[...]` — 抓基线
 - `op=drift, task=xxx, files=[...]` — 比对漂移；`files` 可选，传本次申报改动的清单
-- `op=status, task=xxx` — 组合判定：基线时间 + 漂移 + 最近一次复核记录 → `gate.allowed`
+- `op=status, task=xxx` — 组合判定：基线时间 + 复核快照 + 最近一次复核记录 → `gate.allowed`
 - `op=add, task=xxx, reviewer=provider/model, reportPath=..., bugs=N, concerns=N, verdict=converged|not-converged` — 记账复核报告
 - `op=list, limit=10, task=xxx` — 查复核账本（可按任务过滤）
 
@@ -68,14 +68,14 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 ```
 
 - `## BUG` 区块必须存在；每条 BUG 带 `文件.扩展名:行号`，且文件真实存在、行号在范围内。扩展名覆盖常见语言（js/ts/py/go/rs/java/php/vue/sql/md/yaml…），带空格的路径用反引号或引号包起来，例如 `` `src/my file.js:9` ``。
-- `## CONCERN` 区块可选；写了就要求条目数等于 `--concerns`（`- 无`、`- 没有发现问题`、`- none found` 等视为 0 条）。
+- `## CONCERN` 区块可选；`concerns>0` 时必须写，条目数要等于 `--concerns`（`- 无`、`- 没有发现问题`、`- none found` 等视为 0 条）。
 - 报告里的 BUG 条目数必须等于 `--bugs`；`converged` 时不允许任何 BUG 条目。
 - 「结论:」行必须与 `verdict` 一致，且全文结论不能互相矛盾。
 - 证据路径按「绝对路径 → `root`（可选）→ 报告所在目录」解析，不依赖当前工作目录；只校验普通文件，超过 8MB 的证据跳过行号检查。
 
 ## 数据
 
-默认写在 `~/.dsh/review-gate/`：`baselines/*.json` + `reviews.jsonl` + `receipts.jsonl`。可用 `dataDir` 覆盖；装配补丁里的 `config.dataDir` 作为默认值（留空则忽略），`config.reviewer` 作为 `op=add` 的默认复核者。
+默认写在 `~/.dsh/review-gate/`：`baselines/*.json` + `reviews.jsonl` + `receipts.jsonl`。可用 `dataDir` 覆盖；装配补丁里的 `config.dataDir` 作为默认值（留空则忽略，相对路径按插件加载时的工作目录解析，建议写绝对路径），`config.reviewer` 作为 `op=add` 的默认复核者。
 
 账本只追加：每条记录写入口追加一次并回读校验该段，不再整文件重写；`op=list` 分块扫描、只在内存里保留最后 `limit` 条。
 

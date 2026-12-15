@@ -212,9 +212,10 @@ export function appendLine(file, line, { logPath } = {}) {
     const fd = openSync(file, 'a');
     try { writeFileSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
     const want = sha256Buffer(data);
+    const expectedSize = sizeBefore + data.length;
     let actual = null;
     const sizeAfter = existsSync(file) ? statSync(file).size : 0;
-    if (sizeAfter === sizeBefore + data.length) {
+    if (sizeAfter >= expectedSize) {
       const rfd = openSync(file, 'r');
       try {
         const buf = Buffer.alloc(data.length);
@@ -224,7 +225,8 @@ export function appendLine(file, line, { logPath } = {}) {
     }
     const verified = actual === want;
     const receipt = { at: new Date().toISOString(), file, mode: 'append', offset: sizeBefore, bytes: data.length, after: actual, verified, logged: false, logError: null };
-    if (!verified) { try { truncateSync(file, sizeBefore); } catch {} }
+    // 只有确认文件没有超出本次追加范围时才回滚，避免误删别的写入者追加的内容。
+    if (!verified && sizeAfter <= expectedSize) { try { truncateSync(file, sizeBefore); } catch {} }
     if (logPath !== null) {
       const res = appendReceipt(receipt, logPath || paths().receipts);
       receipt.logged = res.logged; receipt.logError = res.logError;
@@ -334,24 +336,29 @@ function verifyEvidence(bullet, reportPath, { root = null, maxBytes = MAX_EVIDEN
   const errors = [];
   for (const { path: rel, line: lineNo } of all) {
     // 解析顺序：绝对路径 → root（可选）→ 报告所在目录；不再回退到服务 cwd。
-    const bases = [];
-    if (path.isAbsolute(rel)) bases.push(null);
-    else { if (root) bases.push(root); bases.push(path.dirname(reportPath)); }
+    // 裸路径前面可能黏了中文正文（如「这说明a.js:2」），解析失败时去掉前导中文再试。
+    const variants = [rel];
+    const trimmed = rel.replace(/^[\u4e00-\u9fff]+/, '');
+    if (trimmed && trimmed !== rel) variants.push(trimmed);
     let hit = null, size = 0, notFile = false;
-    for (const base of bases) {
-      const cand = base === null ? rel : path.resolve(base, rel);
-      let st;
-      try { st = statSync(cand); } catch { continue; }
-      if (!st.isFile()) { notFile = true; break; }
-      hit = cand; size = st.size; break;
+    for (const v of variants) {
+      const bases = path.isAbsolute(v) ? [null] : (root ? [root, path.dirname(reportPath)] : [path.dirname(reportPath)]);
+      for (const base of bases) {
+        const cand = base === null ? v : path.resolve(base, v);
+        let st;
+        try { st = statSync(cand); } catch { continue; }
+        if (!st.isFile()) { notFile = true; break; }
+        hit = cand; size = st.size; break;
+      }
+      if (hit || notFile) break;
     }
     if (notFile) { errors.push(`证据不是普通文件：${rel}`); continue; }
     if (!hit) { errors.push(`引用的文件不存在：${rel}`); continue; }
     if (size > maxBytes) { errors.push(`证据文件过大（超过 ${maxBytes} 字节），跳过行号校验：${rel}`); continue; }
     try {
-      const st = readFileSync(hit, 'utf8');
-      const trimmed = st.endsWith('\n') ? st.slice(0, -1) : st;
-      const lines = trimmed === '' ? 0 : trimmed.split(/\r?\n/).length;
+      const body = readFileSync(hit, 'utf8');
+      const stripped = body.endsWith('\n') ? body.slice(0, -1) : body;
+      const lines = stripped === '' ? 0 : stripped.split(/\r?\n/).length;
       if (lineNo < 1 || lineNo > lines) errors.push(`行号越界：${rel}:${lineNo}（文件共 ${lines} 行）`);
     } catch { errors.push(`证据文件读不了：${rel}`); }
   }
@@ -403,6 +410,7 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   if (verdict === 'converged' && bullets.length > 0) throw new Error('converged 的报告不允许存在 BUG 条目');
 
   const cSection = getSection(text, 'CONCERN');
+  if (concerns > 0 && cSection === null) throw new Error(`报告缺少「## CONCERN」区块，但 concerns=${concerns}`);
   if (cSection !== null) {
     const cBullets = cSection.split(/\r?\n/).map((l)=>l.trim()).filter((t)=>/^[-*•]\s+/.test(t) && !NO_BUG.test(t));
     if (cBullets.length !== concerns) throw new Error(`报告 CONCERN 条目数(${cBullets.length}) 与 concerns(${concerns}) 不一致`);
@@ -465,8 +473,8 @@ function scanLedger(file, { limit = Infinity, task = null } = {}) {
 
 export function list({ dataDir, limit = 10, task = null } = {}) {
   const p = paths(dataDir);
-  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0 };
   if (!Number.isInteger(limit) || limit < 1) throw new Error('limit 必须是正整数');
+  if (!existsSync(p.ledger)) return { total: 0, entries: [], badLines: 0 };
   const res = withFileLock(p.ledger, () => scanLedger(p.ledger, { limit, task }), { timeoutMs: 3000 });
   return { total: res.total, entries: res.entries, badLines: res.badLines };
 }
