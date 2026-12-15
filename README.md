@@ -57,12 +57,15 @@ dsh plugin --profile web add github:Ditey0303/dsh-review-gate
 - 报告里的 BUG 条目数必须等于 `--bugs`；`converged` 时不允许任何 BUG 条目。
 - 报告里的 CONCERN 条目数必须等于 `--concerns`。
 - 「结论:」行必须与 `verdict` 一致，且全文结论不能互相矛盾。
+- 证据路径按「绝对路径 → `root`（可选）→ 报告所在目录」解析，不依赖当前工作目录；只校验普通文件，超过 8MB 的证据跳过行号检查。
 
 ## 数据
 
 默认写在 `~/.dsh/review-gate/`：`baselines/*.json` + `reviews.jsonl` + `receipts.jsonl`。可用 `dataDir` 覆盖。
 
 基线同时记录文件的原始路径与绝对路径（`schemaVersion: 1`），`op=drift` 因此不依赖当前工作目录；`op=add` 也把 `reportPath` 记成绝对路径。旧格式基线仍可读取，`op=drift` 会返回 `legacy: true`，建议重新抓一次基线。
+
+`op=baseline` 与 `op=add` 会返回 `receipt: { verified, logged, bytes }`：`verified` 表示写入后回读哈希一致，`logged` 表示回执日志是否落盘。回执日志写失败不影响本次写入，但结果里会附 `warning`。
 
 ## 适用
 

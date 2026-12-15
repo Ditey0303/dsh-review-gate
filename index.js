@@ -13,8 +13,14 @@ export const inject = ['tools'];
 
 const OP = ['classify', 'baseline', 'drift', 'add', 'list'];
 
+// 回执日志写失败不影响本次写入，但必须让调用方看到，而不是静默成功。
+function withReceipt(result, receipt) {
+  if (receipt && !receipt.logged) result.warning = `回执日志写入失败：${receipt.logError}`;
+  return result;
+}
+
 async function execute(args, exec) {
-  const { op, task, files, reviewer, reportPath, bugs, concerns, verdict, limit, dataDir, linesAdded, linesRemoved, riskPaths } = args ?? {};
+  const { op, task, files, reviewer, reportPath, bugs, concerns, verdict, limit, dataDir, root, linesAdded, linesRemoved, riskPaths } = args ?? {};
   if (!OP.includes(op)) return { ok: false, error: `op 只接受 ${OP.join(' / ')}` };
   try {
     if (op === 'classify') {
@@ -23,15 +29,15 @@ async function execute(args, exec) {
     }
     if (op === 'baseline') {
       const r = baseline({ task, files, dataDir, force: !!(args && args.force) });
-      return { ok: true, op, task: r.task, files: r.files.length, at: r.at };
+      return withReceipt({ ok: true, op, task: r.task, files: r.files.length, at: r.at, receipt: r.receipt }, r.receipt);
     }
     if (op === 'drift') {
       const r = drift({ task, dataDir });
       return { ok: true, op, task: r.task, count: r.count, drifted: r.drifted, legacy: r.legacy };
     }
     if (op === 'add') {
-      const r = add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir });
-      return { ok: true, op, task: r.task, verdict: r.verdict, at: r.at };
+      const r = add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir, root });
+      return withReceipt({ ok: true, op, task: r.task, verdict: r.verdict, at: r.at, receipt: r.receipt }, r.receipt);
     }
     if (op === 'list') {
       const r = list({ dataDir, limit: limit ?? 10 });
@@ -47,7 +53,7 @@ export async function apply(ctx, config = {}) {
   const tool = {
     name: 'review_gate',
     host: 'independent',
-    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移；op=add 校验并记账复核报告（报告须含 BUG/CONCERN 区块与「结论: converged|not-converged」，每条 BUG 必带真实存在的文件:行号，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本。',
+    description: '独立复核门（带成本闸门）：先 op=classify 按改动行数/文件数/风险路径定档，T0 文档改动不过门（0 调用）；T1 小改 ≤30 行且 ≤2 文件 → 免费档 1 轮；T2 中等 ≤200 行且 ≤6 文件 → 免费档 1 轮；T3 大改或命中鉴权/支付/安全/补丁/回执/发布路径 → 付费强模型 1 轮。禁止不分大小一律复审；每项改动最多 1 轮 reviewer，不再为追求 converged 反复开审。op=baseline 抓文件哈希基线；op=drift 比对漂移；op=add 校验并记账复核报告（报告须含 BUG/CONCERN 区块与「结论: converged|not-converged」，每条 BUG 必带真实存在的文件:行号，证据按「绝对路径 → root → 报告所在目录」解析且只校验普通文件，BUG 数必须与 bugs 一致，converged 不允许 BUG）；op=list 查复核账本。baseline/add 会返回 receipt（回读 verified、回执 logged），回执日志写失败时附 warning。',
     parameters: {
       type: 'object',
       properties: {
@@ -60,6 +66,7 @@ export async function apply(ctx, config = {}) {
         force: { type: 'boolean', description: 'baseline 覆盖已有基线' },
         reviewer: { type: 'string', description: 'add 必填：复核者 provider/model' },
         reportPath: { type: 'string', description: 'add 必填：复核报告文件路径' },
+        root: { type: 'string', description: 'add 可选：证据相对路径的解析根目录；缺省按报告所在目录解析，均不依赖当前工作目录' },
         bugs: { type: 'integer', description: 'add 必填：报告里的 BUG 条目数' },
         concerns: { type: 'integer', description: 'add 必填：报告里的 CONCERN 条目数' },
         verdict: { type: 'string', enum: ['converged', 'not-converged'], description: 'add 必填：结论' },

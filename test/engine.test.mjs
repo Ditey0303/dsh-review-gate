@@ -14,8 +14,9 @@ import path from 'node:path';
 import {
   baseline, drift, add, list, acquireLock, hashFile, __test,
 } from '../engine.mjs';
+import { apply } from '../index.js';
 
-const { processStartMs } = __test;
+const { processStartMs, verifyEvidence, MAX_EVIDENCE_BYTES } = __test;
 
 const ENGINE_URL = new URL('../engine.mjs', import.meta.url).href;
 const ORIGIN_CWD = process.cwd();
@@ -266,4 +267,172 @@ test('processStartMs：自身接近启动时刻，异常 pid 返回 null', () =>
       child.kill('SIGKILL');
     }
   }
+});
+
+// ---------------- 自查修复 ----------------
+
+test('损坏或格式不对的基线给出可读错误，而不是 TypeError', () => {
+  const dataDir = tmp('rg-data-');
+  const bdir = path.join(dataDir, 'baselines');
+  mkdirSync(bdir, { recursive: true });
+  writeFileSync(path.join(bdir, 'bad.json'), '{not json');
+  assert.throws(() => drift({ task: 'bad', dataDir }), /基线文件损坏/);
+  writeFileSync(path.join(bdir, 'shape.json'), JSON.stringify({ schemaVersion: 1, task: 'shape' }));
+  assert.throws(() => drift({ task: 'shape', dataDir }), /基线文件格式不对/);
+});
+
+test('报告路径是目录时报清晰错误', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const dirAsReport = path.join(proj, 'report.md');
+  mkdirSync(dirAsReport);
+  assert.throws(
+    () => add({ task: 'd', reviewer: 'x/y', reportPath: dirAsReport, bugs: 0, concerns: 0, verdict: 'converged', dataDir }),
+    /报告不是普通文件/,
+  );
+});
+
+// ---------------- P0-2 ----------------
+
+test('baseline/add 返回回执信息并写入 receipts.jsonl', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n2\n');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+
+  process.chdir(proj);
+  const snap = baseline({ task: 'rc', files: ['a.js'], dataDir });
+  assert.deepEqual(snap.receipt && { verified: snap.receipt.verified, logged: snap.receipt.logged }, { verified: true, logged: true });
+  assert.ok(snap.receipt.bytes > 0);
+
+  const entry = add({ task: 'rc', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(entry.receipt.verified, true);
+  assert.equal(entry.receipt.logged, true);
+
+  const lines = readFileSync(path.join(dataDir, 'receipts.jsonl'), 'utf8').split('\n').filter(Boolean);
+  assert.ok(lines.length >= 2);
+  const last = JSON.parse(lines[lines.length - 1]);
+  assert.equal(last.verified, true);
+  assert.equal(last.file, path.join(dataDir, 'reviews.jsonl'));
+});
+
+test('回执日志写失败时上报 logged:false，写入本身仍然成功', () => {
+  const dataDir = tmp('rg-data-');
+  const proj = tmp('rg-proj-');
+  const report = writeReport(proj, '## BUG\n- 无\n结论: converged\n');
+  mkdirSync(path.join(dataDir, 'receipts.jsonl'), { recursive: true });
+
+  process.chdir(proj);
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  const snap = baseline({ task: 'no-receipt', files: ['a.js'], dataDir });
+  assert.equal(snap.receipt.verified, true);
+  assert.equal(snap.receipt.logged, false);
+  assert.ok(snap.receipt.logError);
+  assert.equal(drift({ task: 'no-receipt', dataDir }).count, 0);
+
+  const entry = add({ task: 'no-receipt', reviewer: 'x/y', reportPath: report, bugs: 0, concerns: 0, verdict: 'converged', dataDir });
+  assert.equal(entry.receipt.logged, false);
+  assert.equal(list({ dataDir }).total, 1);
+});
+
+test('工具入口透出 receipt 与 warning，并暴露 root 参数', async () => {
+  const tools = [];
+  await apply({ tools: { register: (t) => tools.push(t) } }, {});
+  assert.equal(tools.length, 1);
+  const tool = tools[0];
+  assert.ok(tool.parameters.properties.root);
+
+  const proj = tmp('rg-proj-');
+  writeFileSync(path.join(proj, 'a.js'), '1\n');
+  process.chdir(proj);
+
+  const dataDir = tmp('rg-data-');
+  const ok = await tool.execute({ op: 'baseline', task: 'idx', files: ['a.js'], dataDir });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.receipt.verified, true);
+  assert.equal(ok.receipt.logged, true);
+  assert.equal(ok.warning, undefined);
+
+  const broken = tmp('rg-data-');
+  mkdirSync(path.join(broken, 'receipts.jsonl'), { recursive: true });
+  const degraded = await tool.execute({ op: 'baseline', task: 'idx2', files: ['a.js'], dataDir: broken });
+  assert.equal(degraded.ok, true);
+  assert.equal(degraded.receipt.logged, false);
+  assert.match(degraded.warning, /回执日志写入失败/);
+});
+
+// ---------------- P0-3 ----------------
+
+test('证据解析顺序：绝对路径 → root → 报告目录，不回退 cwd', () => {
+  const reportDir = tmp('rg-report-');
+  const rootDir = tmp('rg-root-');
+  const cwdDir = tmp('rg-cwd-');
+  for (const [dir, content] of [
+    [path.join(reportDir, 'src'), 'a\nb\nc\n'],
+    [path.join(rootDir, 'src'), 'only-one-line\n'],
+    [path.join(cwdDir, 'src'), '1\n2\n3\n4\n5\n'],
+  ]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'a.js'), content);
+  }
+  const report = writeReport(reportDir, '## BUG\n- 问题 — src/a.js:3\n结论: not-converged\n');
+  process.chdir(cwdDir);
+
+  // root 优先：root 里只有 1 行，第 3 行应越界。
+  const withRoot = verifyEvidence('- 问题 — src/a.js:3', report, { root: rootDir });
+  assert.match(withRoot[0], /行号越界/);
+
+  // 无 root 时按报告目录解析，3 行文件第 3 行合法。
+  assert.deepEqual(verifyEvidence('- 问题 — src/a.js:3', report), []);
+
+  // 报告目录没有该文件时不再回退 cwd，直接判定不存在。
+  const emptyReportDir = tmp('rg-report-');
+  const missing = verifyEvidence('- 问题 — src/a.js:3', path.join(emptyReportDir, 'r.md'));
+  assert.match(missing[0], /引用的文件不存在/);
+});
+
+test('证据指向目录时判定「不是普通文件」', () => {
+  const dir = tmp('rg-proj-');
+  mkdirSync(path.join(dir, 'foo.js'));
+  const errors = verifyEvidence('- 问题 — foo.js:1', path.join(dir, 'r.md'), { root: dir });
+  assert.match(errors[0], /证据不是普通文件/);
+});
+
+test('超大证据文件跳过行号校验', () => {
+  const dir = tmp('rg-proj-');
+  writeFileSync(path.join(dir, 'a.js'), '1\n2\n3\n');
+  const errors = verifyEvidence('- 问题 — a.js:99', path.join(dir, 'r.md'), { root: dir, maxBytes: 5 });
+  assert.match(errors[0], /证据文件过大/);
+  assert.equal(MAX_EVIDENCE_BYTES, 8 * 1024 * 1024);
+});
+
+test('不存在的证据报错只回显报告里的相对引用，不含绝对路径', () => {
+  const dir = tmp('rg-proj-');
+  const errors = verifyEvidence('- 问题 — src/missing.js:1', path.join(dir, 'r.md'), { root: dir });
+  assert.match(errors[0], /src\/missing\.js/);
+  assert.ok(!errors[0].includes(dir));
+});
+
+test('add 端到端：root 生效，绝对路径证据可用', () => {
+  const dataDir = tmp('rg-data-');
+  const reportDir = tmp('rg-report-');
+  const rootDir = tmp('rg-root-');
+  process.chdir(tmp('rg-empty-'));
+  mkdirSync(path.join(rootDir, 'src'), { recursive: true });
+  writeFileSync(path.join(rootDir, 'src', 'a.js'), 'a\nb\nc\n');
+  const abs = path.join(rootDir, 'src', 'a.js');
+
+  const byRoot = writeReport(reportDir, '## BUG\n- 问题 — src/a.js:2\n结论: not-converged\n', 'by-root.md');
+  const e1 = add({ task: 'r1', reviewer: 'x/y', reportPath: byRoot, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir, root: rootDir });
+  assert.equal(e1.bugs, 1);
+
+  const byAbs = writeReport(reportDir, `## BUG\n- 问题 — ${abs}:3\n结论: not-converged\n`, 'by-abs.md');
+  const e2 = add({ task: 'r2', reviewer: 'x/y', reportPath: byAbs, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir });
+  assert.equal(e2.bugs, 1);
+
+  const overRoot = writeReport(reportDir, '## BUG\n- 问题 — src/a.js:99\n结论: not-converged\n', 'over.md');
+  assert.throws(
+    () => add({ task: 'r3', reviewer: 'x/y', reportPath: overRoot, bugs: 1, concerns: 0, verdict: 'not-converged', dataDir, root: rootDir }),
+    /行号越界/,
+  );
 });

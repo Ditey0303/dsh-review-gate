@@ -162,11 +162,16 @@ export function writeWithReceipt(file, content, options = {}) {
     const fd = openSync(file, 'r+');
     try { fsyncSync(fd); } finally { closeSync(fd); }
     let after = hashFile(file);
-    if (after !== want && originalBuf !== null) {
-      const rb = `${file}.${process.pid}.${randomUUID().slice(0,8)}.rollback`;
-      const rfd = openSync(rb, 'w');
-      try { writeFileSync(rfd, originalBuf); fsyncSync(rfd); } finally { closeSync(rfd); }
-      try { renameSync(rb, file); after = hashFile(file); } catch {}
+    if (after !== want) {
+      if (originalBuf !== null) {
+        const rb = `${file}.${process.pid}.${randomUUID().slice(0,8)}.rollback`;
+        const rfd = openSync(rb, 'w');
+        try { writeFileSync(rfd, originalBuf); fsyncSync(rfd); } finally { closeSync(rfd); }
+        try { renameSync(rb, file); } catch {}
+      } else {
+        try { unlinkSync(file); } catch {}
+      }
+      after = hashFile(file);
     }
     const receipt = { at: new Date().toISOString(), file, bytes: data.length, before, after, verified: after === want, logged: false, logError: null };
     if (log) {
@@ -176,6 +181,12 @@ export function writeWithReceipt(file, content, options = {}) {
     if (!receipt.verified) throw new Error(`回读不一致：${file} 写入 ${want.slice(0,12)}…，读回 ${String(after).slice(0,12)}…`);
     return receipt;
   } finally { if (release) release(); }
+}
+
+// 回执里只透出调用方需要核对的部分，避免把整份 before/after 哈希塞进工具输出。
+function receiptInfo(receipt) {
+  if (!receipt) return null;
+  return { verified: receipt.verified, logged: receipt.logged, logError: receipt.logError, bytes: receipt.bytes };
 }
 
 function safeTask(task) {
@@ -196,18 +207,21 @@ export function baseline({ task, files, dataDir, force = false }) {
   });
   const snapshot = { schemaVersion: 1, task, at: new Date().toISOString(), files: rows };
   let refusal = null;
+  let receipt = null;
   withFileLock(fp, () => {
     if (existsSync(fp) && !force) { refusal = `基线已存在：${task}（要覆盖加 force）`; return; }
-    writeWithReceipt(fp, JSON.stringify(snapshot, null, 2) + '\n', { lock: false, logPath: p.receipts });
+    receipt = writeWithReceipt(fp, JSON.stringify(snapshot, null, 2) + '\n', { lock: false, logPath: p.receipts });
   });
   if (refusal) throw new Error(refusal);
-  return snapshot;
+  return { ...snapshot, receipt: receiptInfo(receipt) };
 }
 export function drift({ task, dataDir }) {
   const p = paths(dataDir);
   const bp = path.join(p.baselines, `${safeTask(task)}.json`);
   if (!existsSync(bp)) throw new Error(`无基线：${task}`);
-  const base = JSON.parse(readFileSync(bp, 'utf8'));
+  let base;
+  try { base = JSON.parse(readFileSync(bp, 'utf8')); } catch (e) { throw new Error(`基线文件损坏：${bp} — ${e.message}`); }
+  if (!base || !Array.isArray(base.files)) throw new Error(`基线文件格式不对：${bp}`);
   const legacy = base.schemaVersion === undefined;
   const drifted = [];
   for (const f of base.files) {
@@ -235,8 +249,9 @@ function getSection(text, name) {
 }
 const NO_BUG = /^[-*•]\s*(?:无|没有|none|n\/a|na|无\s*BUG|无\s*bugs?|无\s*问题|没有\s*BUG|未发现\s*BUG|没有发现|未发现)[\s。.．]*\s*(?:[（(][^）)]*[）)])?\s*$/i;
 const EVIDENCE = /(?:[A-Za-z]:)?(?:[A-Za-z0-9_./\\-]|[\u4e00-\u9fff])+\.(?:m?js|cjs|ts|tsx|jsx|py|md|json|ya?ml|ps1|sh|txt|html|css|toml):[1-9]\d*/i;
+const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
-function verifyEvidence(bullet, reportPath) {
+function verifyEvidence(bullet, reportPath, { root = null, maxBytes = MAX_EVIDENCE_BYTES } = {}) {
   const all = [...bullet.matchAll(new RegExp(EVIDENCE.source, 'gi'))].map((m) => m[0]);
   if (!all.length) return ['缺少 路径.扩展名:行号'];
   const errors = [];
@@ -244,28 +259,42 @@ function verifyEvidence(bullet, reportPath) {
     const idx = raw.lastIndexOf(':');
     const rel = raw.slice(0, idx);
     const lineNo = Number(raw.slice(idx + 1));
-    const candidates = [path.isAbsolute(rel) ? rel : path.resolve(path.dirname(reportPath), rel), path.isAbsolute(rel) ? rel : path.resolve(process.cwd(), rel)];
-    let hit = null;
-    for (const c of candidates) if (existsSync(c)) { hit = c; break; }
+    // 解析顺序：绝对路径 → root（可选）→ 报告所在目录；不再回退到服务 cwd。
+    const bases = [];
+    if (path.isAbsolute(rel)) bases.push(null);
+    else { if (root) bases.push(root); bases.push(path.dirname(reportPath)); }
+    let hit = null, size = 0, notFile = false;
+    for (const base of bases) {
+      const cand = base === null ? rel : path.resolve(base, rel);
+      let st;
+      try { st = statSync(cand); } catch { continue; }
+      if (!st.isFile()) { notFile = true; break; }
+      hit = cand; size = st.size; break;
+    }
+    if (notFile) { errors.push(`证据不是普通文件：${rel}`); continue; }
     if (!hit) { errors.push(`引用的文件不存在：${rel}`); continue; }
+    if (size > maxBytes) { errors.push(`证据文件过大（超过 ${maxBytes} 字节），跳过行号校验：${rel}`); continue; }
     try {
       const st = readFileSync(hit, 'utf8');
       const trimmed = st.endsWith('\n') ? st.slice(0, -1) : st;
       const lines = trimmed === '' ? 0 : trimmed.split(/\r?\n/).length;
       if (lineNo < 1 || lineNo > lines) errors.push(`行号越界：${rel}:${lineNo}（文件共 ${lines} 行）`);
-    } catch (e) { errors.push(`证据文件读不了：${rel} — ${e.message}`); }
+    } catch { errors.push(`证据文件读不了：${rel}`); }
   }
   return errors;
 }
 
-export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir }) {
+export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataDir, root }) {
   const p = paths(dataDir);
   if (!task || !reviewer || !reportPath) throw new Error('缺 task / reviewer / reportPath');
   if (!Number.isInteger(bugs) || bugs < 0) throw new Error('bugs 必须是非负整数');
   if (!Number.isInteger(concerns) || concerns < 0) throw new Error('concerns 必须是非负整数');
   if (!['converged', 'not-converged'].includes(verdict)) throw new Error('verdict 只接受 converged | not-converged');
   const absReport = path.resolve(reportPath);
-  if (!existsSync(absReport)) throw new Error(`报告不存在：${reportPath}`);
+  let reportStat;
+  try { reportStat = statSync(absReport); } catch { throw new Error(`报告不存在：${reportPath}`); }
+  if (!reportStat.isFile()) throw new Error(`报告不是普通文件：${reportPath}`);
+  if (reportStat.size > MAX_EVIDENCE_BYTES) throw new Error(`报告过大（超过 ${MAX_EVIDENCE_BYTES} 字节）：${reportPath}`);
   const reportBuf = readFileSync(absReport);
   const text = reportBuf.toString('utf8');
 
@@ -293,7 +322,7 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   const evErrors = [];
   for (const b of bullets) {
     if (!EVIDENCE.test(b)) evErrors.push(`BUG 条目缺证据：${b.slice(0,50)}`);
-    else evErrors.push(...verifyEvidence(b, absReport));
+    else evErrors.push(...verifyEvidence(b, absReport, { root }));
   }
   if (evErrors.length) throw new Error(`BUG 证据核验失败 ${evErrors.length} 条：${evErrors[0]}`);
   if (bullets.length !== bugs) throw new Error(`报告 BUG 条目数(${bullets.length}) 与 bugs(${bugs}) 不一致`);
@@ -308,13 +337,14 @@ export function add({ task, reviewer, reportPath, bugs, concerns, verdict, dataD
   const entry = { at: new Date().toISOString(), task, reviewer, bugs, concerns, verdict, reportPath: absReport, reportSha256: sha256Buffer(reportBuf) };
   const line = JSON.stringify(entry) + '\n';
   mkdirSync(path.dirname(p.ledger), { recursive: true });
+  let receipt = null;
   withFileLock(p.ledger, () => {
     const before = hashFile(p.ledger);
     const existing = existsSync(p.ledger) ? readFileSync(p.ledger, 'utf8') : '';
     const sep = existing && !existing.endsWith('\n') ? '\n' : '';
-    writeWithReceipt(p.ledger, existing + sep + line, { expectedBefore: before, lock: false, logPath: p.receipts });
+    receipt = writeWithReceipt(p.ledger, existing + sep + line, { expectedBefore: before, lock: false, logPath: p.receipts });
   });
-  return entry;
+  return { ...entry, receipt: receiptInfo(receipt) };
 }
 
 export function list({ dataDir, limit = 10 } = {}) {
@@ -371,4 +401,4 @@ export function classify({ files = [], linesAdded = 0, linesRemoved = 0, riskPat
   return { tier, review: true, maxRounds: policy.maxRounds, reviewer: policy.reviewer, free: policy.free, totalLines: total, files: norm.length, riskHits, reasons };
 }
 
-export const __test = { getSection, verifyEvidence, NO_BUG, EVIDENCE, paths, DOC_EXT, RISK_RE, processStartMs };
+export const __test = { getSection, verifyEvidence, NO_BUG, EVIDENCE, paths, DOC_EXT, RISK_RE, processStartMs, MAX_EVIDENCE_BYTES };
